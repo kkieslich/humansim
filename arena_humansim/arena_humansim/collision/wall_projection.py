@@ -182,8 +182,21 @@ def _keep_side(
     for end in range(ends):
         sign = 2.0 * end - 1.0 if ends == 2 else 0.0
         t, _, _, _, buf = _first_crossing(
-            segments, cell_start, cell_walls, wall_cx0, wall_cy0, origin_x, origin_y, cell, nx, ny,
-            s0x + sign * o0x, s0y + sign * o0y, pos[i, 0] + sign * ox, pos[i, 1] + sign * oy, buf,
+            segments,
+            cell_start,
+            cell_walls,
+            wall_cx0,
+            wall_cy0,
+            origin_x,
+            origin_y,
+            cell,
+            nx,
+            ny,
+            s0x + sign * o0x,
+            s0y + sign * o0y,
+            pos[i, 0] + sign * ox,
+            pos[i, 1] + sign * oy,
+            buf,
         )
         if t <= 1.0:
             still = True
