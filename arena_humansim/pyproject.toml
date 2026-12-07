@@ -1,3 +1,36 @@
+[project]
+name = "arena_humansim"
+version = "0.0.0"
+dependencies = [
+    "setuptools",
+    "attrs",
+    "cattrs",
+    "pyyaml",
+    "numpy",
+    "scipy",
+    "numba",
+    "py_trees",
+    "pyastar2d",
+    "pydantic",
+    "tqdm",
+    "pyarrow>=14",
+    "rosbags",
+]
+dynamic = ["description", "license", "maintainers", "scripts", "entry-points"]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "pytest-xdist", "hypothesis>=6", "pandas>=2.0", "arena_humansim[socialgail,nsp,robot]"]
+socialgail = ["torch>=2.2", "torch-geometric>=2.5"]
+nsp = ["torch>=2.2"]
+sarl = ["torch>=2.2"]
+dsrnn = ["torch>=2.2"]
+drlvo = ["torch>=2.2", "stable_baselines3>=2.0", "gymnasium>=0.29"]
+cadrl = ["torch>=2.2"]
+robot = ["arena_humansim[sarl,dsrnn,drlvo,cadrl]"]
+
+[tool.uv]
+package = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
