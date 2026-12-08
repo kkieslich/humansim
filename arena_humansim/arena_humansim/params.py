@@ -40,6 +40,7 @@ GLOBAL_PLANNER_LANE_OFFSET = Param[float]("global_planner.lane_offset", LANE_OFF
 GLOBAL_PLANNER_CONGESTION_INTERVAL = Param[float]("global_planner.congestion_interval", 5.0, "Navmesh: every this many seconds routes weigh each passage by how much slower walkers move there at its current density, by Weidmann's speed-density relation (0 = off) [s].", constraint=Range(0.0, 600.0))
 GLOBAL_PLANNER_STALL_TIME = Param[float]("global_planner.stall_time", 8.0, "An agent that moves less than 0.3 m in this long plans its route anew (0 = never) [s].", constraint=Range(0.0, 600.0))
 LOCAL_PLANNER = Param[str]("local_planner", "sfm", "Default local planner module name.")
+LOCAL_PLANNER_PARAMS = Param[str]("local_planner_params", "", 'JSON applied once to the default local planner through apply_policy_params, e.g. {"kind_gains": {"human_robot": {"strength_scale": 1.5, "range_scale": 1.3}}} for SFM (empty = planner defaults).')
 FORCE_LOCAL_PLANNER = Param[bool]("force_local_planner", False, "Put every agent on local_planner, ignoring the scenario's per-agent policies.")
 ROBOT_POLICY = Param[str]("robot_policy", "", "Policy that replaces the policy of every robot-kind agent at scenario load (empty = keep the scenario policy).")
 ROBOT_SHUTDOWN = Param[str]("robot_shutdown", "", "End the sim once every robot latched on its final waypoint: true or false overrides the scenario, empty = use the scenario value.")
@@ -97,6 +98,7 @@ AGENT_MANAGER_PARAMS = (
     GLOBAL_PLANNER_CONGESTION_INTERVAL,
     GLOBAL_PLANNER_STALL_TIME,
     LOCAL_PLANNER,
+    LOCAL_PLANNER_PARAMS,
     FORCE_LOCAL_PLANNER,
     ROBOT_POLICY,
     ROBOT_SHUTDOWN,

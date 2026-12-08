@@ -182,8 +182,21 @@ def _keep_side(
     for end in range(ends):
         sign = 2.0 * end - 1.0 if ends == 2 else 0.0
         t, _, _, _, buf = _first_crossing(
-            segments, cell_start, cell_walls, wall_cx0, wall_cy0, origin_x, origin_y, cell, nx, ny,
-            s0x + sign * o0x, s0y + sign * o0y, pos[i, 0] + sign * ox, pos[i, 1] + sign * oy, buf,
+            segments,
+            cell_start,
+            cell_walls,
+            wall_cx0,
+            wall_cy0,
+            origin_x,
+            origin_y,
+            cell,
+            nx,
+            ny,
+            s0x + sign * o0x,
+            s0y + sign * o0y,
+            pos[i, 0] + sign * ox,
+            pos[i, 1] + sign * oy,
+            buf,
         )
         if t <= 1.0:
             still = True
@@ -401,10 +414,12 @@ def _resolve_grid(
 ) -> np.ndarray:
     """Wall contact of every row; with a start-of-step pose per row (`start_pos`, `start_theta`) no row ends its step across a wall."""
     corrected = np.empty(pos.shape[0], dtype=np.bool_)
-    sweep = start_pos is not None and start_theta is not None
-    if not sweep:
+    if start_pos is None or start_theta is None:
+        sweep = False
         start_pos = pos
         start_theta = theta
+    else:
+        sweep = True
     _resolve_kernel(pos, vel, radius, grid.segments, grid.cell_start, grid.cell_walls, grid.wall_cx0, grid.wall_cy0, grid.origin_x, grid.origin_y, grid.cell, grid.nx, grid.ny, margin, offset, theta, start_pos, start_theta, sweep, corrected)
     return corrected
 
