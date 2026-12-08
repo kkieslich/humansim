@@ -3839,11 +3839,7 @@ class AgentManager(TimeNode):
             response.message = f"Rejected tactile paths: mismatched lengths names={len(request.names)}, starts={len(request.starts)}, ends={len(request.ends)}"
             self._logger.error(response.message)
             return response
-        self._tactile_segments = (
-            np.array([[float(s.x), float(s.y), float(e.x), float(e.y)] for s, e in zip(request.starts, request.ends, strict=True)], dtype=np.float64)
-            if request.starts
-            else np.zeros((0, 4), dtype=np.float64)
-        )
+        self._tactile_segments = np.array([[float(s.x), float(s.y), float(e.x), float(e.y)] for s, e in zip(request.starts, request.ends, strict=True)], dtype=np.float64) if request.starts else np.zeros((0, 4), dtype=np.float64)
         planners = {*self._module_pool["global_planner"].values(), *(s for s in self._wall_aware if isinstance(s, GlobalPlanner))}
         for planner in planners:
             planner.set_tactile_paths(self._tactile_segments)
