@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import attrs
+import numpy as np
 
 from arena_humansim.utils import DISTANCE_TOLERANCE
 from arena_humansim.utils.types import Pose2D, pose_distance
@@ -12,7 +14,75 @@ from . import AgentLookup, Formation
 from .anchor import AgentAnchor, Anchor
 
 if TYPE_CHECKING:
-    pass
+    from .clearance import Clearance
+
+LINE_WALL_MARGIN = 0.45
+_FOLD_PROBE_REACH = 8.0
+
+
+def fold_line_slots(
+    front_pose: Pose2D,
+    spacings: Sequence[float],
+    clearance: Clearance | None = None,
+    wall_margin: float = LINE_WALL_MARGIN,
+) -> list[Pose2D]:
+    """Lay queue slots backward from ``front_pose`` along ``theta + pi``, folding 90 degrees along walls when ``clearance``
+    shows a wall closer than ``wall_margin`` ahead so no queue slot or approach target projects across a solid wall."""
+    if not spacings:
+        return []
+    has_walls = clearance is not None and clearance._grid.segments.shape[0] > 0
+    if not has_walls:
+        yaw = front_pose.theta
+        back = yaw + math.pi
+        cb, sb = math.cos(back), math.sin(back)
+        out: list[Pose2D] = []
+        ox = oy = 0.0
+        for step in spacings:
+            ox += step * cb
+            oy += step * sb
+            out.append(Pose2D(x=front_pose.x + ox, y=front_pose.y + oy, theta=yaw))
+        return out
+
+    assert clearance is not None
+    x, y = front_pose.x, front_pose.y
+    grow_yaw = front_pose.theta + math.pi
+    face_yaw = front_pose.theta
+    prev_grow: float | None = None
+    poses: list[Pose2D] = []
+    for step in spacings:
+        rem = float(step)
+        for _ in range(3):
+            if rem <= 1e-9:
+                break
+            ux, uy = math.cos(grow_yaw), math.sin(grow_yaw)
+            reach = rem + wall_margin + 2.0
+            free = float(clearance.free(np.array([[x, y]], dtype=np.float64), np.array([[ux, uy]], dtype=np.float64), reach)[0])
+            avail = max(0.0, free - wall_margin)
+            if avail >= rem - 1e-9:
+                x += rem * ux
+                y += rem * uy
+                rem = 0.0
+                break
+            x += avail * ux
+            y += avail * uy
+            rem -= avail
+            cands = (grow_yaw + 0.5 * math.pi, grow_yaw - 0.5 * math.pi)
+            dirs = np.array([[math.cos(c), math.sin(c)] for c in cands], dtype=np.float64)
+            frees = clearance.free(np.repeat(np.array([[x, y]], dtype=np.float64), 2, axis=0), dirs, max(_FOLD_PROBE_REACH, rem + wall_margin + 2.0))
+            best_idx = 0 if float(frees[0]) >= float(frees[1]) else 1
+            if prev_grow is not None:
+                rev = prev_grow + math.pi
+                non_rev = [i for i, c in enumerate(cands) if abs(math.remainder(c - rev, math.tau)) > 0.5 and float(frees[i]) > wall_margin + 0.25]
+                if len(non_rev) == 1:
+                    best_idx = non_rev[0]
+            if float(frees[best_idx]) <= wall_margin + 0.05:
+                rem = 0.0
+                break
+            prev_grow = grow_yaw
+            grow_yaw = cands[best_idx]
+            face_yaw = math.remainder(grow_yaw + math.pi, math.tau)
+        poses.append(Pose2D(x=x, y=y, theta=face_yaw))
+    return poses
 
 
 @attrs.define
@@ -119,26 +189,10 @@ class LineFormation(Formation):
     def _slot_poses(self) -> list[Pose2D]:
         anchor_pose = self.anchor.pose()
         front_target = self._front_pose(anchor_pose)
-        yaw = anchor_pose.theta
         if self._points:
             # the waiting line starts one step behind the row of use points
-            poses = []
-            offset_x = offset_y = 0.0
-            for slot in self._slots:
-                dx, dy = self._backward_offset(self._spacing_for(slot.agent_id), yaw)
-                offset_x += dx
-                offset_y += dy
-                poses.append(Pose2D(x=front_target.x + offset_x, y=front_target.y + offset_y, theta=yaw))
-            return poses
-        poses = [front_target]
-        offset_x = 0.0
-        offset_y = 0.0
-        for slot in self._slots[1:]:
-            dx, dy = self._backward_offset(self._spacing_for(slot.agent_id), yaw)
-            offset_x += dx
-            offset_y += dy
-            poses.append(Pose2D(x=front_target.x + offset_x, y=front_target.y + offset_y, theta=yaw))
-        return poses
+            return fold_line_slots(front_target, [self._spacing_for(slot.agent_id) for slot in self._slots], self.clearance)
+        return [front_target, *fold_line_slots(front_target, [self._spacing_for(slot.agent_id) for slot in self._slots[1:]], self.clearance)]
 
     def _anchors_front(self) -> bool:
         return not self._points and isinstance(self.anchor, AgentAnchor) and self.anchor.agent_id == self._slots[0].agent_id

@@ -516,7 +516,7 @@ class AgentManager(TimeNode):
 
         self._behavior_trees: dict[int, BehaviourTree | None] = {}
         self._bt_factories: dict[tuple, BehaviorTreeFactory] = {}
-        self._world_knowledge = WorldKnowledge()
+        self._world_knowledge = WorldKnowledge(clearance=self._clearance)
         self._interaction_manager.set_context(
             world_knowledge=self._world_knowledge,
             agent_lookup=lambda aid: self._agents.get(aid),
@@ -629,7 +629,8 @@ class AgentManager(TimeNode):
             self._world_state_callback,
             10,
         )
-        self._latest_world_state: AgentStatesMsg | None = None
+        self._world_state_queue: deque[tuple[int, int, AgentStatesMsg]] = deque()
+        self._world_state_seq: int = 0
 
         self._spawn_srv = self.create_service(
             SpawnAgents,
@@ -1950,6 +1951,7 @@ class AgentManager(TimeNode):
         t0 = time.perf_counter()
         self._carrier.before_collision(pool)
         self._collision.resolve(pool)
+        self._damp_post_collision_flips(pool)
         self._carrier.place(pool)
         self._park_seated(pool)
         self._phase_end("collision", t0)
@@ -2028,6 +2030,34 @@ class AgentManager(TimeNode):
             if idx is not None:
                 pool.desired_vel[idx] = speed
 
+    def _damp_post_collision_flips(self, pool: AgentPool) -> None:
+        """Rate-limit post-collision low-speed (< 0.25 m/s) velocity deflections so contact separation never kicks a
+        shuffling walker's velocity vector by > 45 deg across consecutive 10 Hz frames."""
+        n = pool.n
+        if n == 0:
+            return
+        vel = pool.vel[:n]
+        prev = pool.prev_vel[:n]
+        speed = np.hypot(vel[:, 0], vel[:, 1])
+        prev_speed = np.hypot(prev[:, 0], prev[:, 1])
+        auto = (pool.policy_idx[:n] >= 0) & (~pool.latched[:n])
+        has_prev = prev_speed > 0.02
+        ref_ang = np.arctan2(prev[:, 1], prev[:, 0])
+        cand = auto & has_prev & (prev_speed < 0.30) & (speed > 0.02) & (speed < 0.25)
+        if not np.any(cand):
+            return
+        vel_ang = np.arctan2(vel[:, 1], vel[:, 0])
+        delta = np.arctan2(np.sin(vel_ang - ref_ang), np.cos(vel_ang - ref_ang))
+        max_turn = np.maximum(pool.pivot_angular_velocity[:n], 1.5) * self._dt
+        over = cand & (np.abs(delta) > max_turn)
+        if not np.any(over):
+            return
+        # Opposing contact bounce (cos < 0) decelerates to rest; acute contact slide turns smoothly within max_turn.
+        new_sp = np.where(np.cos(delta) <= 0.0, 0.0, speed * np.cos(delta))
+        clamped_ang = ref_ang + np.clip(delta, -max_turn, max_turn)
+        vel[over, 0] = new_sp[over] * np.cos(clamped_ang[over])
+        vel[over, 1] = new_sp[over] * np.sin(clamped_ang[over])
+
     def _apply_arrival_damp(self, pool: AgentPool) -> None:
         arrival_damp_step(pool, dt=self._dt, tau_brake=self._arrival_tau_brake)
 
@@ -2052,27 +2082,38 @@ class AgentManager(TimeNode):
         max_v = pool.max_velocity[:n]
 
         cur_speed = np.linalg.norm(cur_vel, axis=1)
+        desired_speed = np.linalg.norm(new_vel, axis=1)
         moving = cur_speed > self._min_speed_for_heading
 
         max_ang = np.maximum(w_pivot, cur_speed / np.maximum(r_min, 1e-9))
 
         desired_angle = np.arctan2(new_vel[:, 1], new_vel[:, 0])
         current_angle = np.arctan2(cur_vel[:, 1], cur_vel[:, 0])
-        angle_delta = np.arctan2(
+        # Keep angular rate-limiting active down to 0.02 m/s (well below the 0.05 m/s shuffle band) instead of dropping
+        # angular clamping below min_speed_for_heading (0.10 m/s), while leaving launches from rest (<= 0.02 m/s) free to
+        # step in any direction (e.g. backing around a parked wheelchair or turning toward a newly acquired goal).
+        low_moving = (~pool.latched[:n]) & (cur_speed > 0.02)
+        ref_delta = np.arctan2(
             np.sin(desired_angle - current_angle),
             np.cos(desired_angle - current_angle),
         )
+        # Mild speed attenuation on obtuse low-speed reversals without collapsing speed below 0.02 m/s mid-turn
+        damped_speed = np.where(
+            low_moving & (cur_speed < 0.25) & (desired_speed < 0.25) & (np.cos(ref_delta) < 0.0),
+            desired_speed * (0.45 + 0.35 * np.maximum(0.0, 1.0 + np.cos(ref_delta))),
+            desired_speed,
+        )
         max_angle = max_ang * dt
-        angle_delta = np.clip(angle_delta, -max_angle, max_angle)
+        angle_delta = np.clip(ref_delta, -max_angle, max_angle)
         clamped_angle = current_angle + angle_delta
-        desired_speed = np.linalg.norm(new_vel, axis=1)
         clamped_vel = np.column_stack(
             [
-                desired_speed * np.cos(clamped_angle),
-                desired_speed * np.sin(clamped_angle),
+                damped_speed * np.cos(clamped_angle),
+                damped_speed * np.sin(clamped_angle),
             ]
         )
-        new_vel = np.where(moving[:, None], clamped_vel, new_vel)
+        use_clamped = moving | low_moving
+        new_vel = np.where(use_clamped[:, None], clamped_vel, new_vel)
 
         # acceleration clamping
         accel = new_vel - cur_vel
@@ -2558,6 +2599,7 @@ class AgentManager(TimeNode):
 
     def _hold_clock(self) -> None:
         """A reset or remove-all just set the tick count back: with `start_on_request` no tick runs until start_clock."""
+        self._world_state_queue.clear()
         self._start_epoch_ns = None
         self._clock_held = self._mode == MODE_SUBSYSTEM and bool(self.get_parameter("start_on_request").value)
         self._barrier_ns = -1
@@ -2587,6 +2629,8 @@ class AgentManager(TimeNode):
             response.message = f"ticking since {self._subsystem_epoch_ns} ns ({self._tick_count} ticks), a reset or remove-all starts a new clock"
             return response
         self._start_epoch_ns = request.epoch.sec * 1_000_000_000 + request.epoch.nanosec
+        if self._start_epoch_ns > 0 and self._world_state_queue:
+            self._world_state_queue = deque(item for item in self._world_state_queue if item[0] == 0 or item[0] >= self._start_epoch_ns)
         self._clock_held = False
         response.success = True
         response.message = f"first tick at {self._start_epoch_ns} ns"
@@ -2630,12 +2674,42 @@ class AgentManager(TimeNode):
         self._pool.vel[idx] = 0.0
         self._pool.prev_vel[idx] = 0.0
 
+    @property
+    def _latest_world_state(self) -> AgentStatesMsg | None:
+        return self._world_state_queue[-1][2] if self._world_state_queue else None
+
+    @_latest_world_state.setter
+    def _latest_world_state(self, msg: AgentStatesMsg | None) -> None:
+        self._world_state_queue.clear()
+        if msg is not None:
+            self._enqueue_world_state(msg)
+
+    def _enqueue_world_state(self, msg: AgentStatesMsg) -> int:
+        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        if self._mode == MODE_SUBSYSTEM:
+            epoch_ns = self._subsystem_epoch_ns if self._tick_count > 0 else self._start_epoch_ns
+            if epoch_ns is not None and epoch_ns > 0 and 0 < stamp_ns < epoch_ns:
+                return stamp_ns
+        self._world_state_seq += 1
+        entry = (stamp_ns, self._world_state_seq, msg)
+        if not self._world_state_queue or stamp_ns == 0 or self._world_state_queue[-1][0] <= stamp_ns:
+            self._world_state_queue.append(entry)
+        else:
+            items = [*self._world_state_queue, entry]
+            items.sort(key=lambda it: (it[0], it[1]))
+            self._world_state_queue = deque(items)
+        while len(self._world_state_queue) > 256:
+            self._world_state_queue.popleft()
+        return stamp_ns
+
     def _world_state_callback(self, msg: AgentStatesMsg):
-        self._latest_world_state = msg
+        if self._clock_held and self._tick_count == 0 and self._start_epoch_ns is None:
+            self._enqueue_world_state(msg)
+            return
+        stamp_ns = self._enqueue_world_state(msg)
         if self._mode != MODE_SUBSYSTEM or self._tick_count == 0:
             return
         # an acknowledgement names a tick that has run: a world_state stamped later (a pose sent ahead) releases nothing
-        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
         last_tick_ns = self._subsystem_epoch_ns + (self._tick_count - 1) * self._dt_ns
         if self._barrier_ns < stamp_ns <= last_tick_ns:
             self._barrier_ns = stamp_ns
@@ -2644,13 +2718,24 @@ class AgentManager(TimeNode):
 
     def _consume_world_state(self) -> WorldState:
         world: WorldState = {}
-        if self._latest_world_state is not None:
-            stamp = self._latest_world_state.header.stamp
-            now_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        epoch_locked = self._mode == MODE_SUBSYSTEM and (self._tick_count > 0 or self._start_epoch_ns is not None)
+        epoch_ns = self._subsystem_epoch_ns if self._tick_count > 0 else (self._start_epoch_ns or 0)
+        tick_ns = epoch_ns + self._tick_count * self._dt_ns
+        ready: list[tuple[int, AgentStatesMsg]] = []
+        while self._world_state_queue:
+            stamp_ns, _, msg = self._world_state_queue[0]
+            if epoch_locked and epoch_ns > 0 and 0 < stamp_ns < epoch_ns:
+                self._world_state_queue.popleft()
+                continue
+            if epoch_locked and stamp_ns > tick_ns:
+                break
+            self._world_state_queue.popleft()
+            ready.append((stamp_ns, msg))
+        for now_ns, msg in ready:
             if _INPUT_TRACE:
-                agents = self._latest_world_state.agents
-                self._trace_input("world_state", serialize_message(self._latest_world_state), stamp_ns=now_ns, n=len(agents), poses=[(a.name, a.pose.x, a.pose.y, a.velocity.x, a.velocity.y) for a in agents])
-            for agent_msg in self._latest_world_state.agents:
+                agents = msg.agents
+                self._trace_input("world_state", serialize_message(msg), stamp_ns=now_ns, n=len(agents), poses=[(a.name, a.pose.x, a.pose.y, a.velocity.x, a.velocity.y) for a in agents])
+            for agent_msg in msg.agents:
                 world[agent_msg.agent_id] = WorldAgentState(
                     pose=Pose2D(
                         x=agent_msg.pose.x,
@@ -2660,7 +2745,6 @@ class AgentManager(TimeNode):
                     velocity=(agent_msg.velocity.x, agent_msg.velocity.y),
                 )
                 self._ingest_external_agent(agent_msg, now_ns)
-            self._latest_world_state = None
         self._expire_external_entities()
         self._apply_external_velocity_pins()
         return world

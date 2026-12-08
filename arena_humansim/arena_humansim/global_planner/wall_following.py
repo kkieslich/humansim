@@ -106,7 +106,7 @@ def _bridge(mask: np.ndarray, d: np.ndarray, known: np.ndarray, at: np.ndarray, 
         if j - i > 1 and at[j] - at[i] <= gap:
             out[i + 1 : j] = True
             across = np.interp(at[i + 1 : j], [at[i], at[j]], [d[i], d[j]])
-            filled[i + 1 : j] = np.where(known[i + 1 : j], d[i + 1 : j], across)
+            filled[i + 1 : j] = np.where(known[i + 1 : j], np.minimum(d[i + 1 : j], across), across)
     return out, filled
 
 
@@ -215,6 +215,7 @@ def follow_walls(
     bridge: float = 0.0,
     axial: float = 0.0,
     ends: float = 0.0,
+    guide_cast: Cast | None = None,
 ) -> Shaped:
     """`polyline` moved sideways so that it keeps `offset` from a wall wherever one runs along it.
 
@@ -249,7 +250,12 @@ def follow_walls(
     steady[:-1] |= change <= along
     steady[0] = change[0] <= along
     steady &= hit
-    allowed = (d <= reach) & steady
+    if guide_cast is not None:
+        d_guide = np.column_stack([guide_cast(points, left, far), guide_cast(points, -left, far)])
+        is_guide = hit & (np.abs(d - d_guide) <= 1e-6)
+    else:
+        is_guide = hit
+    allowed = (d <= reach) & steady & is_guide
     if corridor > 0.0:
         allowed &= (steady.all(axis=1) & (width < corridor))[:, None]
     sides = (1.0, -1.0)
@@ -273,10 +279,14 @@ def follow_walls(
     cost[0, 0] = cost[-1, 0] = 0.0
     states = _choose(cost, want)
     full = want[np.arange(n), states]
-    shift = full.copy()
-    if early:
-        shift = _spread(np.maximum(shift, 0.0), at, ramp) - _spread(np.maximum(-shift, 0.0), at, ramp)
+    on_wall = states != 0
+    wall_shift = full.copy()
+    spread_cap = np.full(n, np.inf)
     for _ in range(12):
+        shift = wall_shift.copy()
+        if early:
+            spread = _spread(np.maximum(wall_shift, 0.0), at, ramp) - _spread(np.maximum(-wall_shift, 0.0), at, ramp)
+            shift = np.where(on_wall, wall_shift, np.clip(spread, -spread_cap, spread_cap))
         shift = _ramp(np.maximum(shift, 0.0), at, ramp) - _ramp(np.maximum(-shift, 0.0), at, ramp)
         shift = np.where(np.abs(shift) < SMALL, 0.0, shift)
         there = points + shift[:, None] * left
@@ -284,7 +294,8 @@ def follow_walls(
         tight = (~_fits(there, clearance, body, axial, ends) | np.concatenate([[False], cut]) | np.concatenate([cut, [False]])) & (shift != 0.0)
         if not tight.any():
             break
-        shift = np.where(tight, 0.5 * shift, shift)
+        wall_shift = np.where(tight & on_wall, 0.5 * wall_shift, wall_shift)
+        spread_cap = np.where(tight & ~on_wall, 0.5 * np.abs(shift), spread_cap)
     else:
         return none
     moved = points + shift[:, None] * left

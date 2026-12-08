@@ -1,0 +1,188 @@
+"""Unit regression tests for queue-overflow folding and failed-sequence deferral (#215)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import numpy as np
+import py_trees
+import pytest
+
+pytest.importorskip("rclpy")
+
+from arena_humansim.core.agents import ActionDef, BaseAgent, ParamDist, StepDef
+from arena_humansim.core.agents.types import NeedCondition, SequenceDef, TransitionDef
+from arena_humansim.core.behavior.nodes import AutonomousNode, ResolveObjectNode, SequenceStateMachine
+from arena_humansim.core.behavior.nodes.autonomous import ACTION_FAIL_COOLDOWN_S
+from arena_humansim.core.behavior.nodes.navigation import _approach_pose_for
+from arena_humansim.core.behavior.nodes.state_machine import FAILURE_DEFER_S
+from arena_humansim.core.behavior.step_context import StepContext
+from arena_humansim.core.formation.anchor import PoseAnchor
+from arena_humansim.core.formation.clearance import Clearance
+from arena_humansim.core.formation.line import LINE_WALL_MARGIN, LineFormation
+from arena_humansim.core.world_knowledge import WorldKnowledge, WorldObject
+from arena_humansim.utils.event_bus import EventBus
+from arena_humansim.utils.types import (
+    BehaviorTreeMovement,
+    CommandType,
+    HighLevelCommand,
+    NeedsState,
+    NeedState,
+    Pose2D,
+)
+
+
+def _wc1_walls() -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """6 x 6 m pocket room (waiting_hall_clinic wc_1: x in [28, 34], y in [6, 12], door at x=28, y in [8.4, 9.6])."""
+    return [
+        ((28.0, 6.0), (34.0, 6.0)),
+        ((34.0, 6.0), (34.0, 12.0)),
+        ((34.0, 12.0), (28.0, 12.0)),
+        ((28.0, 12.0), (28.0, 9.6)),
+        ((28.0, 8.4), (28.0, 6.0)),
+    ]
+
+
+def test_line_formation_and_approach_fold_inside_pocket_room_walls(agent_factory: Callable[..., BaseAgent]) -> None:
+    clearance = Clearance()
+    clearance.set_walls(_wc1_walls())
+    world = WorldKnowledge(clearance=clearance)
+
+    # Fountain near west/south corner facing east (theta=0), so straight backward ray (-x) hits x=28 wall after ~1.8 m.
+    fountain = WorldObject(
+        object_id="wc1_fountain",
+        type="fountain",
+        pose=Pose2D(x=29.8, y=7.0, theta=0.0),
+        capacity=1,
+    )
+    world.add_object(fountain)
+
+    agents = {aid: agent_factory(agent_id=aid, x=27.0, y=9.0) for aid in range(1, 9)}
+    line = LineFormation(
+        anchor=PoseAnchor(fixed=fountain.pose),
+        agent_lookup=lambda aid: agents.get(aid),
+        base_step=1.0,
+        front_offset=0.5,
+    )
+    line.clearance = clearance
+    for aid in range(1, 9):
+        line.on_join(aid)
+    targets = line.tick(dt=0.05)
+
+    assert len(targets) == 8
+    for aid, pose in targets.items():
+        assert 28.0 + LINE_WALL_MARGIN - 1e-6 <= pose.x <= 34.0 - LINE_WALL_MARGIN + 1e-6, (aid, pose)
+        assert 6.0 + LINE_WALL_MARGIN - 1e-6 <= pose.y <= 12.0 - LINE_WALL_MARGIN + 1e-6, (aid, pose)
+
+    # Even when WorldObject.formation is None, QUEUE_USE uses its default line formation and folds inside the room.
+    world.set_counts({"wc1_fountain": 6}, {"wc1_fountain": 1})
+    approach = _approach_pose_for(fountain, world, interaction_name="QUEUE_USE")
+    assert 28.0 + LINE_WALL_MARGIN - 1e-6 <= approach.x <= 34.0 - LINE_WALL_MARGIN + 1e-6
+    assert 6.0 + LINE_WALL_MARGIN - 1e-6 <= approach.y <= 12.0 - LINE_WALL_MARGIN + 1e-6
+
+    ctx = StepContext()
+    node = ResolveObjectNode("resolve_fountain", agents[1], world, target="fountain", ctx=ctx, interaction_name="QUEUE_USE")
+    node.initialise()
+    assert node.update() == py_trees.common.Status.SUCCESS
+    assert ctx.target_pose == approach
+    assert ctx.interaction_radius >= 1.5 - 1e-6
+
+
+def test_sequence_state_machine_defers_failed_need_sequence_and_clears_command(agent_factory: Callable[..., BaseAgent]) -> None:
+    agent = agent_factory(agent_id=1)
+    agent.movement = BehaviorTreeMovement(command=HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=30.0, y=7.0), desired_velocity=1.2))
+    agent.needs = NeedsState(needs={"thirst": NeedState(value=15.0, decay_rate=0.0)})
+
+    attempts = {"seek_thirst": 0}
+
+    class _FailingSeek(py_trees.behaviour.Behaviour):
+        def update(self) -> py_trees.common.Status:
+            attempts["seek_thirst"] += 1
+            return py_trees.common.Status.FAILURE
+
+    sequences = {
+        "main": py_trees.behaviours.Running(name="main"),
+        "seek_thirst": _FailingSeek(name="seek_thirst"),
+    }
+    sequence_defs = {
+        "main": SequenceDef(
+            steps={},
+            transitions=(TransitionDef(when={"thirst": NeedCondition(below=30.0)}, goto="seek_thirst"),),
+        ),
+        "seek_thirst": SequenceDef(steps={}, on_failure="main"),
+    }
+    dt = 0.25
+    sm = SequenceStateMachine(name="sm", sequences=sequences, sequence_defs=sequence_defs, initial="main", agent=agent, dt=dt)
+    sm.initialise()
+
+    # Tick 1: main transitions to seek_thirst.
+    sm.update()
+    assert sm._current_name == "seek_thirst"
+
+    # Tick 2: seek_thirst fails -> transitions to main, clears command, and defers seek_thirst for FAILURE_DEFER_S.
+    sm.update()
+    assert sm._current_name == "main"
+    assert agent.movement.command is None
+    assert attempts["seek_thirst"] == 1
+
+    for _ in range(int(FAILURE_DEFER_S / dt) - 1):
+        sm.update()
+        assert sm._current_name == "main"
+    assert attempts["seek_thirst"] == 1
+
+    # After FAILURE_DEFER_S elapses, need transition is eligible again.
+    sm.update()
+    sm.update()
+    assert attempts["seek_thirst"] == 2
+
+
+def test_autonomous_node_cools_down_failed_action_and_picks_alternative(agent_factory: Callable[..., BaseAgent]) -> None:
+    agent = agent_factory(agent_id=1)
+    agent.movement = BehaviorTreeMovement(command=HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=5.0, y=5.0), desired_velocity=1.1))
+    agent.needs = NeedsState(
+        needs={
+            "thirst": NeedState(value=5.0, decay_rate=0.0),
+            "rest": NeedState(value=20.0, decay_rate=0.0),
+        }
+    )
+    world = WorldKnowledge()
+    world.add_object(WorldObject(object_id="f1", type="fountain", pose=Pose2D(x=1.0, y=0.0), capacity=1))
+    world.add_object(WorldObject(object_id="b1", type="bench", pose=Pose2D(x=2.0, y=0.0), capacity=2))
+
+    action_defs = {
+        "drink": ActionDef(target="fountain", satisfies={"thirst": 80.0}, duration=ParamDist(1.0)),
+        "sit": ActionDef(target="bench", satisfies={"rest": 50.0}, duration=ParamDist(1.0)),
+    }
+    ran: list[str] = []
+
+    class _FailDrink(py_trees.behaviour.Behaviour):
+        def update(self) -> py_trees.common.Status:
+            ran.append("drink")
+            return py_trees.common.Status.FAILURE
+
+    class _RunSit(py_trees.behaviour.Behaviour):
+        def update(self) -> py_trees.common.Status:
+            ran.append("sit")
+            return py_trees.common.Status.RUNNING
+
+    node = AutonomousNode(
+        name="auto",
+        step_def=StepDef(autonomous=True),
+        agent=agent,
+        action_defs=action_defs,
+        action_trees={"drink": _FailDrink("drink"), "sit": _RunSit("sit")},
+        utility_weights={"thirst": 2.0, "rest": 1.0},
+        world=world,
+        event_bus=EventBus(),
+        rng=np.random.default_rng(0),
+        dt=0.25,
+    )
+    node.initialise()
+
+    node.update()
+    assert ran == ["drink"]
+    assert agent.movement.command is None
+    assert node._cooldown_until["drink"] >= ACTION_FAIL_COOLDOWN_S - 1e-6
+
+    node.update()
+    assert ran == ["drink", "sit"]
