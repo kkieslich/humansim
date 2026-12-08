@@ -51,6 +51,7 @@ from arena_humansim_msgs.srv import (
     RemoveWorldObjects,
     ResetSimulation,
     SetFlow,
+    SetTactilePaths,
     SetTeleportZones,
     SetWaypoints,
     SetZoneAccess,
@@ -548,6 +549,7 @@ class AgentManager(TimeNode):
         self._walls: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {}
         #: bumped at every change of `_walls`: the wall markers are sent again only then, without comparing every wall each tick
         self._walls_rev = 0
+        self._tactile_segments: np.ndarray = np.zeros((0, 4), dtype=np.float64)
         self._obstacles: dict[str, ObstacleData] = {}
         self._lane_sources: dict[str, SourceConfig] = {}
         self._zones = TeleportZones()
@@ -712,6 +714,11 @@ class AgentManager(TimeNode):
             RemoveWorldObjects,
             "remove_world_objects",
             self._remove_world_objects_callback,
+        )
+        self._set_tactile_paths_srv = self.create_service(
+            SetTactilePaths,
+            "set_tactile_paths",
+            self._set_tactile_paths_callback,
         )
         self._set_teleport_zones_srv = self.create_service(
             SetTeleportZones,
@@ -1076,6 +1083,8 @@ class AgentManager(TimeNode):
         self._give_areas([planner])
         self._set_side(planner)
         if isinstance(planner, GlobalPlanner):
+            if len(self._tactile_segments):
+                planner.set_tactile_paths(self._tactile_segments)
             for climbs, radii, _, _ in self._prepared_types.values():
                 planner.prepare(climbs, radii)
 
@@ -3405,10 +3414,14 @@ class AgentManager(TimeNode):
         self._zones.clear_transfers()
         self._zones.set_zones([], [])
         self._prepared_types.clear()
+        self._tactile_segments = np.zeros((0, 4), dtype=np.float64)
         for subsystem in self._wall_aware:
             subsystem.set_walls([])
             if isinstance(subsystem, GlobalPlanner):
+                subsystem.set_tactile_paths(self._tactile_segments)
                 subsystem.forget_prepared()
+        for planner in self._module_pool["global_planner"].values():
+            planner.set_tactile_paths(self._tactile_segments)
         self._world_knowledge.clear()
         self._reseed()
         self._forget_agents()
@@ -3817,6 +3830,25 @@ class AgentManager(TimeNode):
         self._refresh_planners()
         self._publish_world_geometry()
         response.success = True
+        self._logger.debug(response.message)
+        return response
+
+    def _set_tactile_paths_callback(self, request: SetTactilePaths.Request, response: SetTactilePaths.Response) -> SetTactilePaths.Response:
+        if len(request.starts) != len(request.ends) or len(request.names) not in (0, len(request.starts)):
+            response.success = False
+            response.message = f"Rejected tactile paths: mismatched lengths names={len(request.names)}, starts={len(request.starts)}, ends={len(request.ends)}"
+            self._logger.error(response.message)
+            return response
+        self._tactile_segments = (
+            np.array([[float(s.x), float(s.y), float(e.x), float(e.y)] for s, e in zip(request.starts, request.ends, strict=True)], dtype=np.float64)
+            if request.starts
+            else np.zeros((0, 4), dtype=np.float64)
+        )
+        planners = {*self._module_pool["global_planner"].values(), *(s for s in self._wall_aware if isinstance(s, GlobalPlanner))}
+        for planner in planners:
+            planner.set_tactile_paths(self._tactile_segments)
+        response.success = True
+        response.message = f"Set {len(self._tactile_segments)} tactile path segment(s)"
         self._logger.debug(response.message)
         return response
 

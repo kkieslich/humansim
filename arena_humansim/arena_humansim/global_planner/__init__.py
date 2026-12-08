@@ -14,7 +14,7 @@ from arena_humansim.core.pool import KIND_ROBOT, PoolAware
 from arena_humansim.params import LANE_OFFSET_M, LANE_SIDES  # noqa: F401 - the node parameters' defaults, re-exported
 from arena_humansim.utils import ModuleRegistry
 from arena_humansim.utils.loggable import Loggable
-from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D, Segment, WallAware
+from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D, Segment, Segments, WallAware
 from arena_humansim.utils.wall_grid import WallGrid, cast_rays
 
 from ._grid import min_distances_to_paths, next_waypoint
@@ -118,6 +118,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         self._cached_results: dict[int, Pose2D] = {}
         self._wall_segments: list[Segment] = []
         self._wall_grid: tuple[list[Segment], WallGrid] | None = None
+        self._tactile_segments: np.ndarray = np.zeros((0, 4), dtype=np.float64)
         self._radii: dict[int, float] = {}
         self._dt = 0.05
         self._tick = 0
@@ -410,6 +411,16 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         """Per agent what the last `compute` asks of its locomotion (lane steering, holding before a narrow passage);
         empty for a planner without such rules."""
         return {}
+
+    def set_tactile_paths(self, segments: Segments | np.ndarray) -> None:
+        """Replace walkable floor tactile guide segments (`(M, 4)` `[x0, y0, x1, y1]`) without adding collision walls."""
+        arr = np.asarray(segments, dtype=np.float64)
+        segs = np.ascontiguousarray(arr.reshape(-1, 4)) if arr.size else np.zeros((0, 4), dtype=np.float64)
+        if len(segs):
+            segs = np.ascontiguousarray(segs[np.hypot(*(segs[:, 2:] - segs[:, :2]).T) > 1e-9])
+        self._tactile_segments = segs
+        self._forget_paths()
+        self._cached_results = {}
 
     def _forget_paths(self) -> None:
         self._path_cache.clear()

@@ -36,6 +36,10 @@ CORNER_MARGIN = 0.10
 #: A route point where the route turns back on itself by more than this [rad] (120 degrees) is a hairpin: a spike into a
 #: corner that the walker would have to turn round on the spot
 HAIRPIN = 2.0 * math.pi / 3.0
+#: Lateral ray overlap across the route line so tactile rays catch strips on or crossing `d ≈ 0` [m]
+TACTILE_OVERLAP = 0.35
+#: Extra per-metre cost saved by following a floor tactile guide strip (`offset = 0`) over trailing a wall
+TACTILE_PREF = 1.25
 
 Cast = Callable[[np.ndarray, np.ndarray, float], np.ndarray]
 Clearance = Callable[[np.ndarray], np.ndarray]
@@ -135,15 +139,16 @@ def _spread(shift: np.ndarray, at: np.ndarray, slope: float) -> np.ndarray:
 
 
 def _choose(cost: np.ndarray, shift: np.ndarray) -> np.ndarray:
-    """The cheapest sequence of states (0 none, 1 left, 2 right) along the samples: `cost` per sample and state plus the
-    sideways way between neighbouring samples' `shift`s."""
-    n = len(cost)
+    """The cheapest sequence of states (0 none, 1..2 walls, optional 3..4 tactile guides) along the samples: `cost` per
+    sample and state plus the sideways way between neighbouring samples' `shift`s."""
+    n, m = cost.shape
     total = cost[0].copy()
-    back = np.zeros((n, 3), dtype=np.int64)
+    back = np.zeros((n, m), dtype=np.int64)
+    cols = np.arange(m)
     for i in range(1, n):
         step = total[:, None] + np.abs(shift[i][None, :] - shift[i - 1][:, None])
         back[i] = np.argmin(step, axis=0)
-        total = step[back[i], np.arange(3)] + cost[i]
+        total = step[back[i], cols] + cost[i]
     states = np.zeros(n, dtype=np.int64)
     states[-1] = int(np.argmin(total))
     for i in range(n - 1, 0, -1):
@@ -216,6 +221,7 @@ def follow_walls(
     axial: float = 0.0,
     ends: float = 0.0,
     guide_cast: Cast | None = None,
+    tactile_cast: Cast | None = None,
 ) -> Shaped:
     """`polyline` moved sideways so that it keeps `offset` from a wall wherever one runs along it.
 
@@ -265,19 +271,65 @@ def follow_walls(
         if bridge > 0.0:
             allowed[:, k], d[:, k] = _bridge(allowed[:, k], d[:, k], hit[:, k] & (d[:, k] <= reach), at, bridge)
         allowed[:, k] = _runs(allowed[:, k], at, MIN_RUN)
-    if not allowed.any():
-        return none
+    tac_allowed: np.ndarray | None = None
+    s_tac: np.ndarray | None = None
+    if tactile_cast is not None:
+        tac_eps = min(TACTILE_OVERLAP, reach)
+        tac_far = reach + tac_eps
+        raw_l = tactile_cast(points - tac_eps * left, left, tac_far)
+        raw_r = tactile_cast(points + tac_eps * left, -left, tac_far)
+        tac_hit = np.column_stack([raw_l < tac_far - 1e-9, raw_r < tac_far - 1e-9])
+        s_tac = np.column_stack([raw_l - tac_eps, tac_eps - raw_r])
+        for k in range(2):
+            clear_los = np.where(s_tac[:, k] >= 0.0, s_tac[:, k] < d[:, 0] - 1e-6, -s_tac[:, k] < d[:, 1] - 1e-6)
+            tac_hit[:, k] &= clear_los & (np.abs(s_tac[:, k]) <= reach + 1e-9)
+        both_hit = tac_hit[:-1] & tac_hit[1:]
+        tac_change = np.where(both_hit, np.abs(np.diff(s_tac, axis=0)) / gap[:, None], np.inf)
+        tac_steady = np.ones((n, 2), dtype=bool)
+        tac_steady[1:] &= tac_change <= along
+        tac_steady[:-1] |= tac_change <= along
+        tac_steady[0] = tac_change[0] <= along
+        tac_steady &= tac_hit
+        tac_allowed = tac_steady.copy()
+        if corridor > 0.0:
+            tac_allowed &= (steady.all(axis=1) & (width < corridor))[:, None]
+        no_known = np.zeros(n, dtype=bool)
+        for k in range(2):
+            if not either and sides[k] != prefer:
+                tac_allowed[:, k] = False
+            if bridge > 0.0:
+                tac_allowed[:, k], s_tac[:, k] = _bridge(tac_allowed[:, k], s_tac[:, k], no_known, at, bridge)
+            tac_allowed[:, k] = _runs(tac_allowed[:, k], at, MIN_RUN)
 
-    weight = np.concatenate([[gap[0] / 2], (gap[:-1] + gap[1:]) / 2, [gap[-1] / 2]])
-    want = np.column_stack([np.zeros(n), np.maximum(d[:, 0] - offset, 0.0), -np.maximum(d[:, 1] - offset, 0.0)])
-    cost = np.full((n, 3), np.inf)
-    cost[:, 0] = np.where(allowed.any(axis=1), weight * (WORTH if either else 1e6), 0.0)
-    for k in range(2):
-        other = OTHER_SIDE if prefer not in (0.0, sides[k]) else 0.0
-        cost[:, k + 1] = np.where(allowed[:, k], weight * other, np.inf)
-    cost[0, 1:] = cost[-1, 1:] = np.inf
-    cost[0, 0] = cost[-1, 0] = 0.0
-    states = _choose(cost, want)
+    has_tactile = tac_allowed is not None and bool(tac_allowed.any())
+    if not has_tactile:
+        if not allowed.any():
+            return none
+        weight = np.concatenate([[gap[0] / 2], (gap[:-1] + gap[1:]) / 2, [gap[-1] / 2]])
+        want = np.column_stack([np.zeros(n), np.maximum(d[:, 0] - offset, 0.0), -np.maximum(d[:, 1] - offset, 0.0)])
+        cost = np.full((n, 3), np.inf)
+        cost[:, 0] = np.where(allowed.any(axis=1), weight * (WORTH if either else 1e6), 0.0)
+        for k in range(2):
+            other = OTHER_SIDE if prefer not in (0.0, sides[k]) else 0.0
+            cost[:, k + 1] = np.where(allowed[:, k], weight * other, np.inf)
+        cost[0, 1:] = cost[-1, 1:] = np.inf
+        cost[0, 0] = cost[-1, 0] = 0.0
+        states = _choose(cost, want)
+    else:
+        assert tac_allowed is not None and s_tac is not None
+        weight = np.concatenate([[gap[0] / 2], (gap[:-1] + gap[1:]) / 2, [gap[-1] / 2]])
+        any_guide = allowed.any(axis=1) | tac_allowed.any(axis=1)
+        want = np.column_stack([np.zeros(n), np.maximum(d[:, 0] - offset, 0.0), -np.maximum(d[:, 1] - offset, 0.0), s_tac[:, 0], s_tac[:, 1]])
+        cost = np.full((n, 5), np.inf)
+        cost[:, 0] = np.where(any_guide, weight * ((WORTH + TACTILE_PREF) if either else 1e6), 0.0)
+        for k in range(2):
+            other = OTHER_SIDE if prefer not in (0.0, sides[k]) else 0.0
+            cost[:, k + 1] = np.where(allowed[:, k], weight * (TACTILE_PREF + other), np.inf)
+            tac_other = 0.1 * OTHER_SIDE if prefer not in (0.0, sides[k]) else 0.0
+            cost[:, k + 3] = np.where(tac_allowed[:, k], weight * tac_other, np.inf)
+        cost[0, 1:] = cost[-1, 1:] = np.inf
+        cost[0, 0] = cost[-1, 0] = 0.0
+        states = _choose(cost, want)
     full = want[np.arange(n), states]
     on_wall = states != 0
     wall_shift = full.copy()
@@ -327,7 +379,7 @@ def _corners(moved: np.ndarray, line: np.ndarray, tangents: np.ndarray, states: 
         sides.append(float(side[i]))
         wide.append(float(width[i]))
         changed.append(bool(shift[i] != 0.0))
-        if not add or i == n - 1 or states[i] == 0 or states[i] != states[i + 1] or shift[i] == 0.0 or shift[i + 1] == 0.0:
+        if not add or i == n - 1 or states[i] not in (1, 2) or states[i] != states[i + 1] or shift[i] == 0.0 or shift[i + 1] == 0.0:
             continue
         a, b = tangents[i], tangents[i + 1]
         turn = a[0] * b[1] - a[1] * b[0]

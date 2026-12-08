@@ -53,6 +53,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/RemoveWalls.srv"
   "srv/RemoveWorldObjects.srv"
   "srv/SetFlow.srv"
+  "srv/SetTactilePaths.srv"
   "srv/SetTeleportZones.srv"
   "srv/SetWaypoints.srv"
   "srv/SetZoneAccess.srv"
