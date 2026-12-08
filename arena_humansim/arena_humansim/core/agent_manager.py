@@ -1950,8 +1950,9 @@ class AgentManager(TimeNode):
 
         t0 = time.perf_counter()
         self._carrier.before_collision(pool)
+        pre_collision_vel = pool.vel[: pool.n].copy()
         self._collision.resolve(pool)
-        self._damp_post_collision_flips(pool)
+        self._damp_post_collision_flips(pool, pre_collision_vel)
         self._carrier.place(pool)
         self._park_seated(pool)
         self._phase_end("collision", t0)
@@ -2030,9 +2031,9 @@ class AgentManager(TimeNode):
             if idx is not None:
                 pool.desired_vel[idx] = speed
 
-    def _damp_post_collision_flips(self, pool: AgentPool) -> None:
-        """Rate-limit post-collision low-speed (< 0.25 m/s) velocity deflections so contact separation never kicks a
-        shuffling walker's velocity vector by > 45 deg across consecutive 10 Hz frames."""
+    def _damp_post_collision_flips(self, pool: AgentPool, pre_collision_vel: np.ndarray | None = None) -> None:
+        """Rate-limit post-collision low-speed (< 0.25 m/s) velocity deflections with C0-continuous excess attenuation so
+        contact separation never kicks a shuffling walker's velocity vector by > 45 deg or introduces a boundary cliff."""
         n = pool.n
         if n == 0:
             return
@@ -2042,18 +2043,21 @@ class AgentManager(TimeNode):
         prev_speed = np.hypot(prev[:, 0], prev[:, 1])
         auto = (pool.policy_idx[:n] >= 0) & (~pool.latched[:n])
         has_prev = prev_speed > 0.02
-        ref_ang = np.arctan2(prev[:, 1], prev[:, 0])
         cand = auto & has_prev & (prev_speed < 0.30) & (speed > 0.02) & (speed < 0.25)
+        if pre_collision_vel is not None:
+            cand = cand & (np.hypot(vel[:, 0] - pre_collision_vel[:, 0], vel[:, 1] - pre_collision_vel[:, 1]) > 1e-7)
         if not np.any(cand):
             return
+        ref_ang = np.arctan2(prev[:, 1], prev[:, 0])
         vel_ang = np.arctan2(vel[:, 1], vel[:, 0])
         delta = np.arctan2(np.sin(vel_ang - ref_ang), np.cos(vel_ang - ref_ang))
         max_turn = np.maximum(pool.pivot_angular_velocity[:n], 1.5) * self._dt
-        over = cand & (np.abs(delta) > max_turn)
+        excess = np.abs(delta) - max_turn
+        over = cand & (excess > 0.0)
         if not np.any(over):
             return
-        # Opposing contact bounce (cos < 0) decelerates to rest; acute contact slide turns smoothly within max_turn.
-        new_sp = np.where(np.cos(delta) <= 0.0, 0.0, speed * np.cos(delta))
+        # C0-continuous at excess == 0 (factor = cos(0) = 1.0), smoothly reaching 0 at excess >= pi/2.
+        new_sp = speed * np.maximum(0.0, np.cos(np.minimum(excess, 0.5 * np.pi)))
         clamped_ang = ref_ang + np.clip(delta, -max_turn, max_turn)
         vel[over, 0] = new_sp[over] * np.cos(clamped_ang[over])
         vel[over, 1] = new_sp[over] * np.sin(clamped_ang[over])
@@ -2097,10 +2101,12 @@ class AgentManager(TimeNode):
             np.sin(desired_angle - current_angle),
             np.cos(desired_angle - current_angle),
         )
-        # Mild speed attenuation on obtuse low-speed reversals without collapsing speed below 0.02 m/s mid-turn
+        # C0-continuous speed attenuation on obtuse low-speed reversals (factor = 1.0 at cos == 0 and speed == 0.25)
+        speed_gate = np.clip((0.25 - np.maximum(cur_speed, desired_speed)) / 0.15, 0.0, 1.0)
+        obtuse_gate = np.maximum(0.0, -np.cos(ref_delta))
         damped_speed = np.where(
-            low_moving & (cur_speed < 0.25) & (desired_speed < 0.25) & (np.cos(ref_delta) < 0.0),
-            desired_speed * (0.45 + 0.35 * np.maximum(0.0, 1.0 + np.cos(ref_delta))),
+            low_moving,
+            desired_speed * (1.0 - 0.55 * speed_gate * obtuse_gate),
             desired_speed,
         )
         max_angle = max_ang * dt
