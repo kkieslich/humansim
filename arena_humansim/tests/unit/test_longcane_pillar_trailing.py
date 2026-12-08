@@ -144,3 +144,58 @@ def test_narrow_bulkhead_doorway_has_no_pre_door_camel_hump_and_preserves_other_
     adult_pts = np.array([(w.x, w.y) for w in planner.get_cached_paths()[2]])
     chair_pts = np.array([(w.x, w.y) for w in planner.get_cached_paths()[3]])
     assert len(adult_pts) >= 2 and len(chair_pts) >= 2
+
+
+def test_closed_interior_pillar_rings_0p7m_and_1p2m_are_excluded_from_guide_rays() -> None:
+    """Closed 0.7 m x 0.7 m and 1.2 m x 1.2 m interior pillar loops (both polygonal rings and rectangular columns,
+    even with sub-2 cm endpoint jitter across quantization boundaries) have zero free open ends and are excluded."""
+    outer = _box(0.0, -6.0, 30.0, 6.0)
+    pillar_0p7_ring = _ring(8.0, 0.0, 0.35, n=24)
+    pillar_1p2_ring = _ring(15.0, 0.5, 0.60, n=24)
+    # Square 1.2 m x 1.2 m column with a 9 mm seam split across a 0.02 m rounding boundary (19.996 vs 20.005).
+    pillar_1p2_box: list[Segment] = [
+        ((20.005, -0.6), (21.2, -0.6)),
+        ((21.2, -0.6), (21.2, 0.6)),
+        ((21.2, 0.6), (20.0, 0.6)),
+        ((20.0, 0.6), (19.996, -0.6)),
+    ]
+    planner = _make_planner(outer + pillar_0p7_ring + pillar_1p2_ring + pillar_1p2_box)
+    # Only the 4 outer room walls remain in _guide_rays; all three closed interior pillars are excluded.
+    assert len(planner._guide_rays().segments) == 4
+
+
+def test_2p4m_corridor_partition_wall_between_two_doorways_is_retained_in_guide_rays(
+    agent_factory: Callable[..., BaseAgent],
+) -> None:
+    """A legitimate 2.4 m straight corridor partition wall segment between two open 1.5 m doorways has two free open
+    ends (not a closed loop) and MUST be retained in _guide_rays and trailed as a shoreline guide wall."""
+    # Outer building shell (y in [-8, +2]) so north side is open room space; south corridor wall is far at y = -8,
+    # while the north side of the corridor at y = -1.5 has a 2.4 m doorway-to-doorway partition segment x in [8.8, 11.2]
+    # flanked by two doorways x in [7.3, 8.8] and x in [11.2, 12.7], plus longer flanking walls.
+    outer = _box(0.0, -8.0, 20.0, 4.0)
+    west_flank: Segment = ((0.0, -1.5), (7.3, -1.5))
+    short_partition_2p4m: Segment = ((8.8, -1.5), (11.2, -1.5))
+    east_flank: Segment = ((12.7, -1.5), (20.0, -1.5))
+
+    planner = _make_planner([*outer, west_flank, short_partition_2p4m, east_flank])
+    guide_segs = planner._guide_rays().segments
+    # All 4 outer segments + west_flank + short_partition_2p4m + east_flank = 7 segments retained!
+    assert len(guide_segs) == 7
+    assert any(
+        math.isclose(float(s[0]), 8.8, abs_tol=1e-6)
+        and math.isclose(float(s[1]), -1.5, abs_tol=1e-6)
+        and math.isclose(float(s[2]), 11.2, abs_tol=1e-6)
+        and math.isclose(float(s[3]), -1.5, abs_tol=1e-6)
+        for s in guide_segs
+    )
+
+    # Verify a blind_white_cane walker heading westbound along y = -2.3 trails the 2.4 m partition at y = -1.5 - 0.42 = -1.92.
+    cane = _cane(agent_factory, 1, 18.5, -1.92)
+    planner.compute(
+        [cane],
+        {1: HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=1.5, y=-1.92), desired_velocity=0.75)},
+    )
+    pts = sample(np.array([(w.x, w.y) for w in planner.get_cached_paths()[1]]), 0.05)[0]
+    along_partition = pts[(pts[:, 0] >= 9.3) & (pts[:, 0] <= 10.7)]
+    assert len(along_partition) > 0
+    assert along_partition[:, 1] == pytest.approx(-1.5 - 0.42, abs=0.04)
