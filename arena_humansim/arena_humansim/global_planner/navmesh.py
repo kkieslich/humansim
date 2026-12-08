@@ -281,6 +281,7 @@ class NavMeshPlanner(GlobalPlanner):
         self._gives_way: set[tuple[int, int]] = set()
         self._ray_grid: tuple[list, WallGrid] | None = None
         self._guide_grid: tuple[list, WallGrid] | None = None
+        self._tactile_grid: tuple[np.ndarray, WallGrid] | None = None
         #: the wall ends no other wall meets (`_free_ends`), for the walls they were found on
         self._free: tuple[list, np.ndarray] | None = None
         #: narrow-passage turns of walkers without a `passage` block: measured routes, claims (mouth x, y, tick), and
@@ -347,6 +348,18 @@ class NavMeshPlanner(GlobalPlanner):
         self._comfort_radius = comfort_radius
         self._router = None
         self.set_walls(self._wall_segments)
+
+    def set_tactile_paths(self, segments: Segments | np.ndarray) -> None:
+        arr = np.asarray(segments, dtype=np.float64)
+        segs = np.ascontiguousarray(arr.reshape(-1, 4)) if arr.size else np.zeros((0, 4), dtype=np.float64)
+        if len(segs):
+            segs = np.ascontiguousarray(segs[np.hypot(*(segs[:, 2:] - segs[:, :2]).T) > TOL])
+        self._tactile_segments = segs
+        self._tactile_grid = None
+        self._shapes.clear()
+        self._rounded.clear()
+        self._forget_paths()
+        self._cached_results = {}
 
     def set_walls(self, segments: Segments) -> None:
         self._forget_paths()
@@ -641,6 +654,15 @@ class NavMeshPlanner(GlobalPlanner):
         """The distance to the first shoreline guide wall along each ray (excluding free-standing pillar rings and small islands)."""
         return cast_rays(self._guide_rays(), origins, directions, far)
 
+    def _tactile_cast(self, origins: np.ndarray, directions: np.ndarray, far: float | np.ndarray) -> np.ndarray:
+        """The distance to the first walkable floor tactile guide segment along each ray."""
+        return cast_rays(self._tactile_rays(), origins, directions, far)
+
+    def _tactile_rays(self) -> WallGrid:
+        if self._tactile_grid is None or self._tactile_grid[0] is not self._tactile_segments:
+            self._tactile_grid = (self._tactile_segments, WallGrid(self._tactile_segments))
+        return self._tactile_grid[1]
+
     def _rays(self) -> WallGrid:
         """The grid `_cast` casts on, for the current walls."""
         if self._ray_grid is None or self._ray_grid[0] is not self._wall_segments:
@@ -768,7 +790,8 @@ class NavMeshPlanner(GlobalPlanner):
         body = max(radius, MIN_BODY_RADIUS) + LANE_WALL_GAP
         prefer = {"right": -1.0, "left": 1.0}.get(self._lane_side, 0.0)
         if trailing.active:
-            shaped = follow_walls(polyline, self._cast, router.clearance, body=body, offset=trailing.offset, reach=trailing.reach, prefer=prefer, either=True, ramp=TRAIL_RAMP, bridge=trailing.reach, guide_cast=self._guide_cast)
+            tactile_cast = self._tactile_cast if len(self._tactile_segments) else None
+            shaped = follow_walls(polyline, self._cast, router.clearance, body=body, offset=trailing.offset, reach=trailing.reach, prefer=prefer, either=True, ramp=TRAIL_RAMP, bridge=trailing.reach, guide_cast=self._guide_cast, tactile_cast=tactile_cast)
             narrow = 0.0
         else:
             lanes = passage.lanes and prefer != 0.0
