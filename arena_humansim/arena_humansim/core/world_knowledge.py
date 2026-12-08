@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import attrs
 
@@ -34,11 +35,12 @@ class WorldObject:
 
 
 class WorldKnowledge(Loggable):
-    def __init__(self) -> None:
+    def __init__(self, clearance: object | None = None) -> None:
         self._objects: dict[str, WorldObject] = {}
         self._by_type: dict[str, list[WorldObject]] = {}
         self._queue_lengths: dict[str, int] = {}
         self._participants_counts: dict[str, int] = {}
+        self.clearance: Any = clearance
 
     def add_object(self, obj: WorldObject) -> None:
         if (previous := self._objects.get(obj.object_id)) is not None:

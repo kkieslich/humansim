@@ -583,6 +583,7 @@ class BehaviorTreeFactory:
             initial=self._initial,
             agent=agent,
             im=im,
+            dt=dt,
         )
 
         if self._has_needs and agent.needs is not None:

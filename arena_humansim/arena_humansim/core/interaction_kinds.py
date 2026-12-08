@@ -299,6 +299,7 @@ def _registry() -> dict[InteractionType, InteractionKind]:
             handle=_OBJECT_HANDLE,
             contract_defaults=ContractDefaults(min_participants=1, max_participants=1, queueable=True, access=AccessKind.FIFO),
             formation_default=_fs("line", AnchorKind.OBJECT, {"base_step": 1.0}),
+            interaction_radius=1.0 + DISTANCE_TOLERANCE,
         ),
         InteractionType.WAVE_AT: InteractionKind(
             label="WAVE",

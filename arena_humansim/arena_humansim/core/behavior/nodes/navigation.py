@@ -14,6 +14,7 @@ from arena_humansim.core.behavior.nodes.helpers import (
     _set_command,
 )
 from arena_humansim.core.behavior.step_context import StepContext
+from arena_humansim.core.formation.line import fold_line_slots
 from arena_humansim.core.interaction_kinds import InteractionType
 from arena_humansim.core.world_knowledge import WorldKnowledge, WorldObject
 from arena_humansim.utils import DISTANCE_TOLERANCE
@@ -23,8 +24,10 @@ if TYPE_CHECKING:
     from arena_humansim.core.pool import AgentPool
 
 
-def _approach_pose_for(obj: WorldObject, world: WorldKnowledge) -> Pose2D:
+def _approach_pose_for(obj: WorldObject, world: WorldKnowledge, interaction_name: str | None = None) -> Pose2D:
     spec = obj.formation
+    if spec is None and interaction_name is not None and interaction_name in InteractionType.__members__:
+        spec = InteractionType[interaction_name].kind.formation_default
     if spec is None or spec.type != "line":
         return obj.pose
     params = spec.params or {}
@@ -32,13 +35,15 @@ def _approach_pose_for(obj: WorldObject, world: WorldKnowledge) -> Pose2D:
     base_step = float(params.get("base_step", 1.0))
     # the first free use point is in the front row, else the end of the waiting line one step behind the row
     slot_index = max(0, world.participants_count_for_object(obj.object_id) + world.queue_length_for_object(obj.object_id) - obj.use_points + 1)
-    offset = front_offset + slot_index * base_step
     back = obj.pose.theta + math.pi
-    return Pose2D(
-        x=obj.pose.x + offset * math.cos(back),
-        y=obj.pose.y + offset * math.sin(back),
+    front_pose = Pose2D(
+        x=obj.pose.x + front_offset * math.cos(back),
+        y=obj.pose.y + front_offset * math.sin(back),
         theta=obj.pose.theta,
     )
+    if slot_index <= 0:
+        return front_pose
+    return fold_line_slots(front_pose, [base_step] * slot_index, world.clearance)[-1]
 
 
 def _seat_aim(obj: WorldObject, ctx: StepContext, from_pose: Pose2D) -> Pose2D | None:
@@ -61,7 +66,7 @@ def _seat_aim(obj: WorldObject, ctx: StepContext, from_pose: Pose2D) -> Pose2D |
 def _walk_target(obj: WorldObject, world: WorldKnowledge, ctx: StepContext, from_pose: Pose2D) -> Pose2D:
     """Where an object-bound step walks: the nearest free seat's standing point for a sitter, else the approach pose."""
     aim = _seat_aim(obj, ctx, from_pose)
-    return aim if aim is not None else _approach_pose_for(obj, world)
+    return aim if aim is not None else _approach_pose_for(obj, world, ctx.interaction_name)
 
 
 class ResolveObjectNode(py_trees.behaviour.Behaviour):
@@ -95,6 +100,7 @@ class ResolveObjectNode(py_trees.behaviour.Behaviour):
                 _bt_logger.warning(f"Agent {self._agent.state.agent_id}: step {self.name} could not resolve target={self._target!r}")
 
         if obj is not None:
+            self._ctx.interaction_name = self._interaction_name
             self._ctx.aim_seats = self._interaction_name is not None and InteractionType[self._interaction_name].kind.posture == "seated"
             self._ctx.target_pose = _walk_target(obj, self._world, self._ctx, self._agent.state.pose)
             self._ctx.target_object_id = obj.object_id

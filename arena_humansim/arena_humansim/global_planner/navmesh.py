@@ -42,6 +42,9 @@ MIN_BODY_RADIUS = 0.15
 ESCAPE_M, ESCAPE_STEP = 3.0, 0.1
 #: A walker trailing a wall nears and leaves it by this much sideways per metre along its route (45 degrees)
 TRAIL_RAMP = 1.0
+#: Free-standing wall islands / pillar rings whose connected bounding-box diagonal is below this [m] are obstacles to
+#: clear, never shoreline guide walls to trail (`_guide_rays`)
+GUIDE_MIN_SPAN = 3.5
 #: A walker with a lane steers at the point furthest ahead on its route, up to `LOOK_AHEAD` [m], that it can head for
 #: without leaving the route by more than `LOOK_CUT` [m], and at one at least `LOOK_MIN` [m] away from itself
 LOOK_AHEAD, LOOK_STEP, LOOK_CUT, LOOK_MIN = 1.5, 0.25, 0.1, 0.5
@@ -277,6 +280,7 @@ class NavMeshPlanner(GlobalPlanner):
         self._commands: dict[int, PassageCommand] = {}
         self._gives_way: set[tuple[int, int]] = set()
         self._ray_grid: tuple[list, WallGrid] | None = None
+        self._guide_grid: tuple[list, WallGrid] | None = None
         #: the wall ends no other wall meets (`_free_ends`), for the walls they were found on
         self._free: tuple[list, np.ndarray] | None = None
         #: narrow-passage turns of walkers without a `passage` block: measured routes, claims (mouth x, y, tick), and
@@ -285,6 +289,7 @@ class NavMeshPlanner(GlobalPlanner):
         self._turn_claims: dict[int, tuple[float, float, int]] = {}
         self._turn_moved: dict[int, tuple[float, float, int]] = {}
         self._turn_held: set[int] = set()
+        self._turn_queue_depth: dict[tuple[int, int], int] = {}
         self._turn_passages: list[TurnPassage] = []
         #: the stair and escalator halves (name: kind, footprint), per set of halves an agent class does not climb its
         #: walled-off mesh (`NoGo`), and per agent of the last `compute` that set (empty: it climbs every half)
@@ -436,6 +441,7 @@ class NavMeshPlanner(GlobalPlanner):
         if self._router is None or self._mesh is None:
             return
         self._rays()
+        self._guide_rays()
         self._free_ends()
         for climbs, radii in self._prepared.items():
             closed = self._closed_for(climbs)
@@ -631,11 +637,73 @@ class NavMeshPlanner(GlobalPlanner):
         """The distance to the first wall along each ray, `far` where there is none within it."""
         return cast_rays(self._rays(), origins, directions, far)
 
+    def _guide_cast(self, origins: np.ndarray, directions: np.ndarray, far: float | np.ndarray) -> np.ndarray:
+        """The distance to the first shoreline guide wall along each ray (excluding free-standing pillar rings and small islands)."""
+        return cast_rays(self._guide_rays(), origins, directions, far)
+
     def _rays(self) -> WallGrid:
         """The grid `_cast` casts on, for the current walls."""
         if self._ray_grid is None or self._ray_grid[0] is not self._wall_segments:
             self._ray_grid = (self._wall_segments, WallGrid(self._wall_segments))
         return self._ray_grid[1]
+
+    def _guide_rays(self) -> WallGrid:
+        """WallGrid of continuous shoreline guide walls: connected wall components whose bounding-box span is at least
+        `GUIDE_MIN_SPAN`, filtering out free-standing colonnade pillar rings and small detached obstacle islands."""
+        if self._guide_grid is None or self._guide_grid[0] is not self._wall_segments:
+            segs = np.array(self._wall_segments, dtype=np.float64).reshape(-1, 4)
+            segs = segs[np.hypot(*(segs[:, 2:] - segs[:, :2]).T) > TOL]
+            m = len(segs)
+            if m == 0:
+                self._guide_grid = (self._wall_segments, WallGrid([]))
+            else:
+                # Group segments sharing vertices (within 2 cm) into connected wall components.
+                scale = 0.02
+                pts = np.vstack([segs[:, :2], segs[:, 2:]])
+                _, inv = np.unique(np.round(pts / scale).astype(np.int64), axis=0, return_inverse=True)
+                inv = inv.reshape(-1)
+                parent = list(range(m))
+
+                def find(x: int) -> int:
+                    while parent[x] != x:
+                        parent[x] = parent[parent[x]]
+                        x = parent[x]
+                    return x
+
+                first_by_v: dict[int, int] = {}
+                for i in range(m):
+                    for v in (int(inv[i]), int(inv[m + i])):
+                        j = first_by_v.get(v)
+                        if j is None:
+                            first_by_v[v] = i
+                        else:
+                            parent[find(i)] = find(j)
+                # Also merge T-junctions where a segment endpoint touches the interior of another segment within 2 cm.
+                roots = [find(i) for i in range(m)]
+                if len(set(roots)) > 1:
+                    for k in range(2 * m):
+                        seg_idx = k if k < m else k - m
+                        rk = find(seg_idx)
+                        d, _ = _pt_seg(pts[k][None], segs[:, :2], segs[:, 2:])
+                        for hit in np.flatnonzero(d.reshape(-1) <= scale).tolist():
+                            rh = find(hit)
+                            if rk != rh:
+                                parent[rh] = rk
+                                rk = find(seg_idx)
+                comp_pts: dict[int, list[np.ndarray]] = {}
+                for i in range(m):
+                    r = find(i)
+                    comp_pts.setdefault(r, []).append(segs[i])
+                keep_roots: set[int] = set()
+                for r, rows in comp_pts.items():
+                    arr = np.array(rows, dtype=np.float64)
+                    xs = np.concatenate([arr[:, 0], arr[:, 2]])
+                    ys = np.concatenate([arr[:, 1], arr[:, 3]])
+                    if math.hypot(float(xs.max() - xs.min()), float(ys.max() - ys.min())) >= GUIDE_MIN_SPAN:
+                        keep_roots.add(r)
+                kept = np.array([segs[i] for i in range(m) if find(i) in keep_roots], dtype=np.float64).reshape(-1, 4)
+                self._guide_grid = (self._wall_segments, WallGrid(kept))
+        return self._guide_grid[1]
 
     def _shape(self, agent_id: int, router: Router, polyline: np.ndarray) -> np.ndarray:
         """The route of an agent that trails walls (`wall_trailing`) or keeps a lane in corridors (`passage`): laid
@@ -651,7 +719,7 @@ class NavMeshPlanner(GlobalPlanner):
         body = max(radius, MIN_BODY_RADIUS) + LANE_WALL_GAP
         prefer = {"right": -1.0, "left": 1.0}.get(self._lane_side, 0.0)
         if trailing.active:
-            shaped = follow_walls(polyline, self._cast, router.clearance, body=body, offset=trailing.offset, reach=trailing.reach, prefer=prefer, either=True, ramp=TRAIL_RAMP, bridge=trailing.reach)
+            shaped = follow_walls(polyline, self._cast, router.clearance, body=body, offset=trailing.offset, reach=trailing.reach, prefer=prefer, either=True, ramp=TRAIL_RAMP, bridge=trailing.reach, guide_cast=self._guide_cast)
             narrow = 0.0
         else:
             lanes = passage.lanes and prefer != 0.0
@@ -1008,9 +1076,12 @@ class NavMeshPlanner(GlobalPlanner):
                 continue
             narrow, width = hit
             ahead[aid] = narrow.points[0]
+            mouth_key = (round(float(narrow.points[0, 0])), round(float(narrow.points[0, 1])))
+            q_depth = self._turn_queue_depth.get(mouth_key, 0)
+            reach = min(LINE_UP + max(0, q_depth - 3) * (2.0 * radius + PASS_GAP + 0.15), 18.0)
             if s > narrow.line + HOLD_SLACK:
                 phase = "inside"
-            elif s >= narrow.start - LINE_UP:
+            elif s >= narrow.start - reach:
                 phase = "near"
             else:
                 continue
@@ -1018,14 +1089,14 @@ class NavMeshPlanner(GlobalPlanner):
         tick = self._tick
         for aid in [a for a in self._turn_moved if a not in present]:
             del self._turn_moved[aid]
-        stuck: set[int] = set()
+        raw_stalled: set[int] = set()
         for aid in seen:
             pose = present[aid].state.pose
             moved = self._turn_moved.get(aid)
             if moved is None or math.hypot(pose.x - moved[0], pose.y - moved[1]) > STALL_M or aid in self._turn_held:
                 self._turn_moved[aid] = (pose.x, pose.y, tick)
             elif (tick - moved[2]) * self._dt >= TURN_STUCK_S:
-                stuck.add(aid)
+                raw_stalled.add(aid)
         # a walker's place in the order of its passage: from when it first came within `LINE_UP`, for as long as its route
         # leads through the same stretch (a crowd that pushes it back does not cost it its place)
         claims: dict[int, tuple[float, float, int]] = {}
@@ -1056,50 +1127,101 @@ class NavMeshPlanner(GlobalPlanner):
                 if met < 0 and width < 2.0 * (sa[1] + sb[1]) + PASS_GAP:
                     against[a].append(b)
                     against[b].append(a)
-        back: set[int] = set()
-        for aid in busy:
-            s, _, narrow, _, phase = seen[aid]
-            if phase != "inside":
-                continue
-            for other in against[aid]:
-                so = seen[other]
-                if so[4] == "inside" and other not in stuck and (s - narrow.line, -aid) < (so[0] - so[2].line, -other):
-                    back.add(aid)
+        # Distinguish a walker standing alone inside for another reason (`stuck`) from one jammed face-to-face (< 2.0 m)
+        # against an opposing contender at a narrow doorway mouth: releasing both ends at once on a mouth jam plugs the door.
+        stuck: set[int] = set()
+        mouth_jammed: set[int] = set()
+        for aid in raw_stalled:
+            pa = present[aid].state.pose
+            if any(math.hypot(pa.x - present[o].state.pose.x, pa.y - present[o].state.pose.y) < 2.0 for o in against[aid]):
+                mouth_jammed.add(aid)
+            else:
+                stuck.add(aid)
         passages: dict[int, list[int]] = {}
         for aid in busy:
             passages.setdefault(root(aid), []).append(aid)
         way_of: dict[int, int] = {}
-        serving: dict[int, int] = {}
-        for members in passages.values():
+        passage_of: dict[int, TurnPassage] = {}
+        for r_id, members in passages.items():
             passage = self._turn_passage(members, seen, tick)
+            passage_of[r_id] = passage
             ref = np.array([passage.ux, passage.uy])
             for aid in members:
                 narrow = seen[aid][2]
                 way_of[aid] = 1 if float(narrow.tangents[len(narrow.tangents) // 2] @ ref) >= 0.0 else -1
-            self._serve(passage, [a for a in members if against[a]], seen, claims, way_of, back, stuck, tick)
+        back: set[int] = set()
+        for r_id, members in passages.items():
+            prev_serving = passage_of[r_id].serving
+            for aid in members:
+                s, _, narrow, _, phase = seen[aid]
+                if phase != "inside":
+                    continue
+                span = max(narrow.end - narrow.start, 0.8)
+                for other in against[aid]:
+                    so = seen[other]
+                    if so[4] != "inside" or other in stuck:
+                        continue
+                    if prev_serving != 0 and way_of[aid] != way_of[other]:
+                        if way_of[aid] != prev_serving and s < narrow.start + 0.75 * span:
+                            back.add(aid)
+                            continue
+                        if way_of[other] != prev_serving and so[0] < so[2].start + 0.75 * max(so[2].end - so[2].start, 0.8):
+                            continue
+                    if (s - narrow.line, -aid) < (so[0] - so[2].line, -other):
+                        back.add(aid)
+        serving: dict[int, int] = {}
+        active_turn: dict[int, bool] = {}
+        for r_id, members in passages.items():
+            passage = passage_of[r_id]
+            contested = [a for a in members if against[a]]
+            # If the serving end is face-to-face jammed at the mouth for TURN_STUCK_S while the opposing end has contenders,
+            # hand the turn cleanly to the opposing end and roll the jammed threshold walker back behind its hold line.
+            if passage.serving != 0 and any(a in mouth_jammed and way_of[a] == passage.serving for a in contested) and any(way_of[a] == -passage.serving and a not in stuck for a in contested):
+                for a in contested:
+                    if a in mouth_jammed and way_of[a] == passage.serving:
+                        pose = present[a].state.pose
+                        self._turn_moved[a] = (pose.x, pose.y, tick)
+                        if seen[a][4] == "inside":
+                            back.add(a)
+                passage.serving = -passage.serving
+                passage.since = tick
+                opp = [(claims[a][2], a) for a in contested if way_of[a] == passage.serving and a not in stuck and a not in back]
+                passage.first = min(opp)[1] if opp else -1
+            else:
+                self._serve(passage, contested, seen, claims, way_of, back, stuck, tick)
+            has_active = passage.serving != 0 and any(a not in stuck for a in contested)
             for aid in members:
                 serving[aid] = passage.serving
-        # one of the end that does not have the passage whom the crowd behind pushed past its hold line, but not yet into
-        # the stretch, rolls back behind the line: it neither keeps the other end waiting nor stands in its way out
+                active_turn[aid] = has_active
+        # one of the end that does not have the passage whom the crowd behind pushed past its hold line, into the mouth
+        # threshold, rolls back behind the line: it neither keeps the other end waiting nor stands in its way out
         for aid in busy:
             s, _, narrow, _, phase = seen[aid]
-            if phase == "inside" and s < narrow.start and serving[aid] not in (0, way_of[aid]) and any(o not in stuck for o in against[aid]):
+            thresh = min(narrow.start + 0.35, narrow.end) if narrow.end > narrow.start else narrow.start + 0.25
+            if phase == "inside" and s < thresh and serving[aid] not in (0, way_of[aid]) and (any(o not in stuck for o in against[aid]) or active_turn.get(aid, False)):
                 back.add(aid)
         held: set[int] = set()
         for aid in busy:
             phase = seen[aid][4]
             hold = aid in back
-            if phase == "near" and against[aid]:
-                # the end that does not have the passage waits, as does one while someone of the other end is inside
-                hold = way_of[aid] != serving[aid] or any(o not in stuck and seen[o][4] == "inside" and o not in back for o in against[aid])
+            if phase == "near":
+                if against[aid]:
+                    # the end that does not have the passage waits, as does one while someone of the other end is inside
+                    hold = way_of[aid] != serving[aid] or any(o not in stuck and seen[o][4] == "inside" and o not in back for o in against[aid])
+                elif active_turn.get(aid, False) and way_of[aid] != serving[aid]:
+                    # Same-end adults behind/beside a held wheelchair at a 1.2 m door also wait their end's turn
+                    hold = True
             if hold:
                 held.add(aid)
         # the waiting walkers of one end stand in line beside the mouth in the order they came, so that those coming out pass
         order = sorted((a for a in held if a not in back), key=lambda a: (round(claims[a][0], 0), round(claims[a][1], 0), claims[a][2], a))
         place: dict[int, int] = {}
+        new_depths: dict[tuple[int, int], int] = {}
         for a in order:
-            mouth = (round(claims[a][0], 0), round(claims[a][1], 0))
-            place[a] = sum(1 for b in place if (round(claims[b][0], 0), round(claims[b][1], 0)) == mouth)
+            mouth = (int(round(claims[a][0], 0)), int(round(claims[a][1], 0)))
+            place[a] = new_depths.get(mouth, 0)
+            new_depths[mouth] = place[a] + 1
+        self._turn_queue_depth = new_depths
         for aid in held:
             s, radius, narrow, width, _ = seen[aid]
             way = self._turn_ways[aid]
@@ -1171,17 +1293,41 @@ class NavMeshPlanner(GlobalPlanner):
     def _wait_spot(self, way: TurnWay, narrow: Narrow, width: float, radius: float, place: int) -> tuple[float, float, float, float]:
         """Where a walker waits for its turn, `place` walkers from the mouth: `TURN_HOLD` and one body plus `PASS_GAP`
         per walker ahead of it before the stretch, beside the line through the mouth on the lane side (the other side, or
-        on the line, where the floor does not reach), and the route's direction there."""
+        clamped inside the room walls when the queue exceeds the room depth), and the route's direction there."""
         assert self._router is not None
-        x, y, ux, uy = self._way_at(way, narrow.start - TURN_HOLD - place * (2.0 * radius + PASS_GAP))
+        step = 2.0 * radius + PASS_GAP
+        raw_arc = narrow.start - TURN_HOLD - place * step
         side = 1.0 if self._lane_side == "left" else -1.0
         lateral = width / 2.0 + radius + PASSING_GAP
-        here = np.array([x, y])
-        spots = np.array([(x - side * lateral * uy, y + side * lateral * ux), (x + side * lateral * uy, y - side * lateral * ux)])
-        fits = (self._router.clearance(spots) >= radius + LANE_WALL_GAP) & self._router.line_of_sight(np.repeat(here[None], 2, 0), spots)
-        for spot, ok in zip(spots, fits.tolist(), strict=True):
-            if ok:
-                return float(spot[0]), float(spot[1]), ux, uy
+        need = radius + LANE_WALL_GAP
+
+        # Always try raw_arc first (preserves exact queue ordering in open halls even when raw_arc < 0), falling back to
+        # clamped in-room arcs only when raw_arc projects past a room wall.
+        arcs = [raw_arc]
+        clamped = max(0.0, min(narrow.start - TURN_HOLD, float(way.at[-1])))
+        if abs(clamped - raw_arc) > 1e-6:
+            arcs.append(clamped)
+
+        for idx_arc, arc in enumerate(arcs):
+            x, y, ux, uy = self._way_at(way, arc)
+            here = np.array([x, y])
+            extra = (place // 3) * (2.0 * radius + 0.1) if idx_arc > 0 else 0.0
+            lat = lateral + extra
+            cands = [(x - side * lat * uy, y + side * lat * ux), (x + side * lat * uy, y - side * lat * ux)]
+            if extra > 0.0:
+                cands += [(x - side * lateral * uy, y + side * lateral * ux), (x + side * lateral * uy, y - side * lateral * ux)]
+            spots = np.array(cands, dtype=np.float64)
+            in_room = arc >= 0.0 or bool(self._router.line_of_sight(way.points[:1], here[None])[0])
+            if not in_room:
+                continue
+            clear_here = bool(self._router.clearance(here[None])[0] >= need)
+            los = self._router.line_of_sight(np.repeat(here[None], len(spots), 0), spots) if clear_here else np.zeros(len(spots), dtype=bool)
+            fits = (self._router.clearance(spots) >= need) & los
+            for spot, ok in zip(spots, fits.tolist(), strict=True):
+                if ok:
+                    return float(spot[0]), float(spot[1]), ux, uy
+
+        x, y, ux, uy = self._way_at(way, max(raw_arc, 0.0))
         return x, y, ux, uy
 
     def _queue(self, present: dict, seen: dict[int, tuple[Way, float, Narrow | None, str, float]]) -> dict[int, float]:
@@ -1395,6 +1541,7 @@ class NavMeshPlanner(GlobalPlanner):
         super().forget_agents()
         self._rounded.clear()
         self._round_side.clear()
+        self._turn_queue_depth.clear()
 
     def _reroute(self, agents: list, goals: dict[int, Pose2D], high_level_commands: dict[int, HighLevelCommand]) -> None:
         """Routes of walkers blocked by a robot standing still (`_note_blockers`) go round it instead of into it.

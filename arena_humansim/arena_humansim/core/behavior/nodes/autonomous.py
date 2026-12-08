@@ -9,6 +9,9 @@ from arena_humansim.utils import DT
 from arena_humansim.utils.event_bus import EventBus
 
 _RUNNING = py_trees.common.Status.RUNNING
+_FAILURE = py_trees.common.Status.FAILURE
+#: Sim-time cooldown after an autonomous action subtree fails (e.g. all targets full or patience timeout) [s]
+ACTION_FAIL_COOLDOWN_S = 10.0
 
 
 class AutonomousNode(py_trees.behaviour.Behaviour):
@@ -42,6 +45,8 @@ class AutonomousNode(py_trees.behaviour.Behaviour):
         self._duration: float | None = None
         self._elapsed: float = 0.0
         self._running: py_trees.behaviour.Behaviour | None = None
+        self._running_name: str | None = None
+        self._cooldown_until: dict[str, float] = {}
 
     def _filter_actions(self, action_defs: dict[str, ActionDef]) -> dict[str, ActionDef]:
         if self._step.allowed_actions is not None:
@@ -54,6 +59,7 @@ class AutonomousNode(py_trees.behaviour.Behaviour):
 
     def initialise(self) -> None:
         self._elapsed = 0.0
+        self._cooldown_until.clear()
         self._duration = _sample_param_dist(self._step.duration, self._rng) if self._step.duration is not None else None
 
     def update(self) -> py_trees.common.Status:
@@ -74,15 +80,21 @@ class AutonomousNode(py_trees.behaviour.Behaviour):
         self._elapsed += self._dt
 
         if self._running is None:
-            scored = score_actions(needs, self._actions, self._utility_weights, self._world)
+            available = {k: v for k, v in self._actions.items() if self._elapsed >= self._cooldown_until.get(k, 0.0) - 1e-9}
+            scored = score_actions(needs, available, self._utility_weights, self._world)
             if not scored:
                 _set_command(self._agent, None)
                 return _RUNNING
-            self._running = self._trees[scored[0][0]]
+            self._running_name = scored[0][0]
+            self._running = self._trees[self._running_name]
 
         self._running.tick_once()
         if self._running.status != _RUNNING:
+            if self._running.status == _FAILURE and self._running_name is not None:
+                self._cooldown_until[self._running_name] = self._elapsed + ACTION_FAIL_COOLDOWN_S
+                _set_command(self._agent, None)
             self._running = None
+            self._running_name = None
         return _RUNNING
 
     def terminate(self, new_status: py_trees.common.Status) -> None:
@@ -90,3 +102,4 @@ class AutonomousNode(py_trees.behaviour.Behaviour):
         if self._running is not None:
             self._running.stop(py_trees.common.Status.INVALID)
             self._running = None
+            self._running_name = None
