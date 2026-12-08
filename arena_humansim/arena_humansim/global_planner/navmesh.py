@@ -42,9 +42,9 @@ MIN_BODY_RADIUS = 0.15
 ESCAPE_M, ESCAPE_STEP = 3.0, 0.1
 #: A walker trailing a wall nears and leaves it by this much sideways per metre along its route (45 degrees)
 TRAIL_RAMP = 1.0
-#: Free-standing wall islands / pillar rings whose connected bounding-box diagonal is below this [m] are obstacles to
-#: clear, never shoreline guide walls to trail (`_guide_rays`)
-GUIDE_MIN_SPAN = 3.5
+#: Maximum side span [m] of a detached closed wall loop (pillar ring, structural column, freestanding kiosk/dock island)
+#: excluded from shoreline guide walls (`_guide_rays`); open wall segments with free ends are always kept regardless of length
+GUIDE_ISLAND_MAX_SPAN = 3.5
 #: A walker with a lane steers at the point furthest ahead on its route, up to `LOOK_AHEAD` [m], that it can head for
 #: without leaving the route by more than `LOOK_CUT` [m], and at one at least `LOOK_MIN` [m] away from itself
 LOOK_AHEAD, LOOK_STEP, LOOK_CUT, LOOK_MIN = 1.5, 0.25, 0.1, 0.5
@@ -648,8 +648,9 @@ class NavMeshPlanner(GlobalPlanner):
         return self._ray_grid[1]
 
     def _guide_rays(self) -> WallGrid:
-        """WallGrid of continuous shoreline guide walls: connected wall components whose bounding-box span is at least
-        `GUIDE_MIN_SPAN`, filtering out free-standing colonnade pillar rings and small detached obstacle islands."""
+        """WallGrid of shoreline guide walls, excluding only topologically closed detached interior obstacle islands
+        (connected components with zero free open ends, bounding span <= `GUIDE_ISLAND_MAX_SPAN`, and not enclosing other
+        walls). Open partition walls between doorways remain shoreline guide walls regardless of segment length."""
         if self._guide_grid is None or self._guide_grid[0] is not self._wall_segments:
             segs = np.array(self._wall_segments, dtype=np.float64).reshape(-1, 4)
             segs = segs[np.hypot(*(segs[:, 2:] - segs[:, :2]).T) > TOL]
@@ -657,51 +658,99 @@ class NavMeshPlanner(GlobalPlanner):
             if m == 0:
                 self._guide_grid = (self._wall_segments, WallGrid([]))
             else:
-                # Group segments sharing vertices (within 2 cm) into connected wall components.
+                # Merge endpoints within exact 2 cm Euclidean distance (9-cell bucket union-find avoids grid split seams).
                 scale = 0.02
+                scale_sq = scale * scale
                 pts = np.vstack([segs[:, :2], segs[:, 2:]])
-                _, inv = np.unique(np.round(pts / scale).astype(np.int64), axis=0, return_inverse=True)
-                inv = inv.reshape(-1)
-                parent = list(range(m))
+                v_parent = list(range(2 * m))
 
-                def find(x: int) -> int:
-                    while parent[x] != x:
-                        parent[x] = parent[parent[x]]
-                        x = parent[x]
+                def v_find(x: int) -> int:
+                    while v_parent[x] != x:
+                        v_parent[x] = v_parent[v_parent[x]]
+                        x = v_parent[x]
+                    return x
+
+                buckets: dict[tuple[int, int], list[int]] = {}
+                cells = np.floor(pts / scale).astype(np.int64)
+                for idx in range(2 * m):
+                    cx, cy = int(cells[idx, 0]), int(cells[idx, 1])
+                    px, py = float(pts[idx, 0]), float(pts[idx, 1])
+                    for dx_c in (-1, 0, 1):
+                        for dy_c in (-1, 0, 1):
+                            for other in buckets.get((cx + dx_c, cy + dy_c), ()):
+                                ox, oy = float(pts[other, 0]), float(pts[other, 1])
+                                if (px - ox) ** 2 + (py - oy) ** 2 <= scale_sq:
+                                    v_parent[v_find(idx)] = v_find(other)
+                    buckets.setdefault((cx, cy), []).append(idx)
+
+                v_ids = [v_find(k) for k in range(2 * m)]
+                c_parent = list(range(m))
+
+                def c_find(x: int) -> int:
+                    while c_parent[x] != x:
+                        c_parent[x] = c_parent[c_parent[x]]
+                        x = c_parent[x]
                     return x
 
                 first_by_v: dict[int, int] = {}
                 for i in range(m):
-                    for v in (int(inv[i]), int(inv[m + i])):
+                    for v in (v_ids[i], v_ids[m + i]):
                         j = first_by_v.get(v)
                         if j is None:
                             first_by_v[v] = i
                         else:
-                            parent[find(i)] = find(j)
-                # Also merge T-junctions where a segment endpoint touches the interior of another segment within 2 cm.
-                roots = [find(i) for i in range(m)]
-                if len(set(roots)) > 1:
-                    for k in range(2 * m):
-                        seg_idx = k if k < m else k - m
-                        rk = find(seg_idx)
-                        d, _ = _pt_seg(pts[k][None], segs[:, :2], segs[:, 2:])
-                        for hit in np.flatnonzero(d.reshape(-1) <= scale).tolist():
-                            rh = find(hit)
-                            if rk != rh:
-                                parent[rh] = rk
-                                rk = find(seg_idx)
-                comp_pts: dict[int, list[np.ndarray]] = {}
+                            c_parent[c_find(i)] = c_find(j)
+
+                # Detect T-junctions where a vertex lies within 2 cm of another non-incident segment interior.
+                tjunc_vertices: set[int] = set()
+                unique_v_idx: dict[int, int] = {}
+                for k, vid in enumerate(v_ids):
+                    unique_v_idx.setdefault(vid, k)
+                uv_list = list(unique_v_idx.items())
+                uv_pts = pts[[k for _, k in uv_list]]
+                for start in range(0, len(uv_list), 256):
+                    chunk = uv_pts[start : start + 256]
+                    d_mat, _ = _pt_seg(chunk[:, None, :], segs[None, :, :2], segs[None, :, 2:])
+                    for off, (vid, k_rep) in enumerate(uv_list[start : start + 256]):
+                        seg_rep = k_rep if k_rep < m else k_rep - m
+                        for h in np.flatnonzero(d_mat[off] <= scale).tolist():
+                            if v_ids[h] == vid or v_ids[m + h] == vid:
+                                continue
+                            tjunc_vertices.add(vid)
+                            c_parent[c_find(seg_rep)] = c_find(h)
+
+                # Build deduplicated undirected vertex adjacency and bounding boxes per connected component.
+                comp_segs: dict[int, list[int]] = {}
+                comp_adj: dict[int, dict[int, set[int]]] = {}
                 for i in range(m):
-                    r = find(i)
-                    comp_pts.setdefault(r, []).append(segs[i])
-                keep_roots: set[int] = set()
-                for r, rows in comp_pts.items():
-                    arr = np.array(rows, dtype=np.float64)
+                    r = c_find(i)
+                    comp_segs.setdefault(r, []).append(i)
+                    u, v = v_ids[i], v_ids[m + i]
+                    adj = comp_adj.setdefault(r, {})
+                    adj.setdefault(u, set())
+                    adj.setdefault(v, set())
+                    if u != v:
+                        adj[u].add(v)
+                        adj[v].add(u)
+
+                comp_bbox: dict[int, tuple[float, float, float, float]] = {}
+                for r, idxs in comp_segs.items():
+                    arr = segs[idxs]
                     xs = np.concatenate([arr[:, 0], arr[:, 2]])
                     ys = np.concatenate([arr[:, 1], arr[:, 3]])
-                    if math.hypot(float(xs.max() - xs.min()), float(ys.max() - ys.min())) >= GUIDE_MIN_SPAN:
+                    comp_bbox[r] = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+
+                keep_roots: set[int] = set()
+                for r, adj in comp_adj.items():
+                    free_ends = sum(1 for v, nbrs in adj.items() if len(nbrs) <= 1 and v not in tjunc_vertices)
+                    is_closed = len(adj) >= 3 and free_ends == 0
+                    x0, y0, x1, y1 = comp_bbox[r]
+                    encloses_other = any(o != r and x0 < ox0 and y0 < oy0 and ox1 < x1 and oy1 < y1 for o, (ox0, oy0, ox1, oy1) in comp_bbox.items())
+                    is_detached_island = is_closed and max(x1 - x0, y1 - y0) <= GUIDE_ISLAND_MAX_SPAN and not encloses_other
+                    if not is_detached_island:
                         keep_roots.add(r)
-                kept = np.array([segs[i] for i in range(m) if find(i) in keep_roots], dtype=np.float64).reshape(-1, 4)
+
+                kept = np.array([segs[i] for i in range(m) if c_find(i) in keep_roots], dtype=np.float64).reshape(-1, 4)
                 self._guide_grid = (self._wall_segments, WallGrid(kept))
         return self._guide_grid[1]
 
