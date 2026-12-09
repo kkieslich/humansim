@@ -194,13 +194,13 @@ def _segment_gap(ax: float, ay: float, bx: float, by: float, cx: float, cy: floa
     return math.sqrt(px * px + py * py)
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def _occluded_kernel(pos: np.ndarray, theta: np.ndarray, offsets: np.ndarray, radius: np.ndarray, indptr: np.ndarray, indices: np.ndarray, out: np.ndarray) -> None:
     """out[q] is True when observer i cannot see neighbour j = indices[q] (i's row of the CSR): the sight line from i's
     centre to the nearest point of j's body axis passes through the body of another neighbour k of i that is nearer
     (capsule bodies as their axis segment widened by the radius, round bodies as a disc)."""
     n = indptr.shape[0] - 1
-    for i in range(n):
+    for i in prange(n):
         lo = indptr[i]
         hi = indptr[i + 1]
         ex = pos[i, 0]
@@ -520,7 +520,9 @@ class SFMPlanner(LocalPlanner):
             if self.side != 0.0 and np.any(bias != 0.0):
                 # a neighbour ahead that walks towards one: a sideways push to one's preferred side
                 e_i = e_goal[pair_obs]
-                oncoming = (cos_phi > 0.0) & (np.sum(vel[pair_nbr] * e_i, axis=1) < 0.0) & has_goal[pair_obs]
+                nbr_speed_sq = np.sum(vel[pair_nbr] * vel[pair_nbr], axis=1)
+                intent_oncoming = (nbr_speed_sq < 0.0625) & has_goal[pair_nbr] & (np.sum(e_goal[pair_nbr] * e_i, axis=1) < -0.3)
+                oncoming = (cos_phi > 0.0) & ((np.sum(vel[pair_nbr] * e_i, axis=1) < 0.0) | intent_oncoming) & has_goal[pair_obs]
                 side = np.column_stack([e_i[:, 1], -e_i[:, 0]])
                 pair_forces = pair_forces + (magnitudes * bias * oncoming)[:, None] * side
             np.add.at(f_rep, pair_obs, pair_forces)

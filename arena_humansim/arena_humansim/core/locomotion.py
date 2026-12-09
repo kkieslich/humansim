@@ -4,6 +4,7 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
+from numba import njit
 
 from arena_humansim.core import interaction_classes
 from arena_humansim.core.agents.types import MAX_HARMONICS
@@ -300,6 +301,30 @@ class LocomotionExtension(PoolAware):
         if self._commanded:
             self._hold(pool, np.flatnonzero(self.hold[: pool.n]), dt)
 
+    @staticmethod
+    def _in_same_direction_queue(pool: AgentPool, rec: np.ndarray, dist: np.ndarray) -> np.ndarray:
+        """True for recovering rows queued behind a neighbor ahead moving or intending the same direction."""
+        in_queue = np.zeros(rec.size, dtype=np.bool_)
+        n = pool.n
+        indptr = pool.neighbor_indptr
+        indices = pool.neighbor_indices
+        if n == 0 or len(indices) == 0 or len(indptr) <= n:
+            return in_queue
+        _in_same_direction_queue_kernel(
+            rec,
+            dist,
+            pool.pos[:n],
+            pool.vel[:n],
+            pool.goal_pos[:n],
+            pool.has_goal[:n],
+            pool.agent_radius[:n],
+            pool.axial_offset[:n],
+            indptr,
+            indices,
+            in_queue,
+        )
+        return in_queue
+
     def _recover(self, pool: AgentPool, rows: np.ndarray, dt: float) -> None:
         rec = rows[self.stall_after[rows] > 0.0]
         if rec.size == 0:
@@ -315,8 +340,9 @@ class LocomotionExtension(PoolAware):
         self.goal_seen[rec] = goal
         improved = dist < self.best_goal_dist[rec] - IMPROVE_M
         reset = ~tracked | new_goal | improved
+        in_queue = self._in_same_direction_queue(pool, rec, dist) & tracked & (self.mode[rec] == MODE_NORMAL)
         self.best_goal_dist[rec] = np.where(reset, dist, self.best_goal_dist[rec])
-        self.stall_timer[rec] = np.where(reset, 0.0, self.stall_timer[rec] + dt)
+        self.stall_timer[rec] = np.where(reset, 0.0, np.where(in_queue, self.stall_timer[rec], self.stall_timer[rec] + dt))
         self.mode[rec] = np.where(tracked, self.mode[rec], MODE_NORMAL)
         mode = self.mode[rec]
 
@@ -339,7 +365,7 @@ class LocomotionExtension(PoolAware):
         self.best_goal_dist[rec] = np.where(rotate_done, dist, self.best_goal_dist[rec])
 
         threshold = np.where(self.cooldown[rec] > 0.0, np.minimum(self.stall_after[rec], RESTALL_AFTER_S), self.stall_after[rec])
-        stalled = tracked & (mode == MODE_NORMAL) & ~rotate_done & (self.stall_timer[rec] >= threshold)
+        stalled = tracked & (mode == MODE_NORMAL) & ~rotate_done & ~in_queue & (self.stall_timer[rec] >= threshold)
         to_reverse = stalled & (self.cooldown[rec] > 0.0) & (self.reverse_m[rec] > 0.0)
         mode = np.where(to_reverse, MODE_REVERSE, np.where(stalled, MODE_ROTATE, mode))
         self.stall_timer[rec] = np.where(stalled, 0.0, self.stall_timer[rec])
@@ -381,3 +407,62 @@ class LocomotionExtension(PoolAware):
     def frame_arrays(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         act = self.active[rows]
         return np.where(act, self.phase[rows], 0.0), np.where(act, self.cadence[rows], 0.0)
+
+
+@njit(cache=True)
+def _in_same_direction_queue_kernel(
+    rec: np.ndarray,
+    dist: np.ndarray,
+    pos: np.ndarray,
+    vel: np.ndarray,
+    goal: np.ndarray,
+    has_goal: np.ndarray,
+    radii: np.ndarray,
+    axial: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """Set out[k] True when recovering agent row=rec[k] follows a moving same-direction neighbor ahead."""
+    for k in range(rec.size):
+        if dist[k] <= GOAL_NEAR_M:
+            continue
+        row = rec[k]
+        if not has_goal[row]:
+            continue
+        lo = indptr[row]
+        hi = indptr[row + 1]
+        if hi <= lo:
+            continue
+        gx = goal[row, 0] - pos[row, 0]
+        gy = goal[row, 1] - pos[row, 1]
+        gn = math.hypot(gx, gy)
+        if gn < 1e-9:
+            gn = 1e-9
+        ex = gx / gn
+        ey = gy / gn
+        ri = radii[row]
+        ai = axial[row]
+        for q in range(lo, hi):
+            nbr = indices[q]
+            rx = pos[nbr, 0] - pos[row, 0]
+            ry = pos[nbr, 1] - pos[row, 1]
+            fwd = rx * ex + ry * ey
+            if fwd <= 0.15 or fwd >= ri + radii[nbr] + ai + axial[nbr] + 1.5:
+                continue
+            lat = abs(rx * ey - ry * ex)
+            if lat >= ri + radii[nbr] + 0.45:
+                continue
+            fwd_vel = vel[nbr, 0] * ex + vel[nbr, 1] * ey
+            if fwd_vel > 0.05:
+                out[k] = True
+                break
+            if has_goal[nbr] and fwd_vel > 0.02:
+                ngx = goal[nbr, 0] - pos[nbr, 0]
+                ngy = goal[nbr, 1] - pos[nbr, 1]
+                ngn = math.hypot(ngx, ngy)
+                if ngn < 1e-9:
+                    ngn = 1e-9
+                if (ngx * ex + ngy * ey) / ngn > 0.3:
+                    out[k] = True
+                    break
