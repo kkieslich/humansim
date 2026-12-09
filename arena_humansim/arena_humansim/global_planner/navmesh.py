@@ -85,6 +85,7 @@ WIDEST_BODY = 0.8
 SIDE_WIDTH, SIDE_WIDTH_HI, SIDE_LO_RAMP, SIDE_ADULT, SIDE_GAP, SIDE_RAMP, SIDE_LEAD = 1.8, 2.0, 0.25, 0.5, 0.1, 0.5, 1.5
 #: Directional lane keeping applies inside corridors up to this width [m], sampled every `LANE_SAMPLE_STEP` [m]
 LANE_CORRIDOR_MIN, LANE_CORRIDOR_MAX, LANE_CAST_FAR, LANE_SAMPLE_STEP, LANE_TURN_RAD, LANE_WIDE_TURN_RAD, LANE_BRIDGE_M, LANE_ALONG_CORR, LANE_CORR_MIN_RUN = 2.2, 6.5, 16.0, 2.0, 0.05, 0.95, 2.2, 0.4, 3.0
+_OPEN_FAN = tuple((math.cos(math.radians(d)), math.sin(math.radians(d))) for d in (-20.0, 0.0, 20.0))
 #: Relative path slowdown increase since planning that triggers route replanning on the congestion tick, sampled every `CONGESTION_SAMPLE_STEP` [m]
 CONGESTION_REPLAN_DELTA, CONGESTION_SAMPLE_STEP = 0.30, 3.0
 #: A walker waiting for its turn stops with its body middle this far before the narrow stretch [m]
@@ -1748,6 +1749,42 @@ class NavMeshPlanner(GlobalPlanner):
                 out[k] = half
         return out
 
+    def _clear_open_intersections(
+        self,
+        sampled: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+        all_dp: np.ndarray,
+        all_do: np.ndarray,
+        bounds: list[int],
+    ) -> None:
+        """Disable wide outer-bend sweeping where a turn meets an open continuing corridor (3/4-way intersection)."""
+        probe_orig: list[np.ndarray] = []
+        probe_dirs: list[np.ndarray] = []
+        probe_clusters: list[tuple[int, int, int]] = []
+        for s_idx, (_, pts, dirs, bends, win_wide, _, u) in enumerate(sampled):
+            if not win_wide.any():
+                continue
+            a = bounds[s_idx]
+            for ba, bb in _edges(bends):
+                if not win_wide[ba:bb].any():
+                    continue
+                mid = (ba + bb) // 2
+                dp_m, do_m = float(all_dp[a + mid]), float(all_do[a + mid])
+                away = dirs[mid] if dp_m >= do_m else -dirs[mid]
+                probe = pts[mid] + min(0.5 * max(dp_m, do_m), 4.0) * away
+                for base_dir in (u[max(0, ba - 1)], -u[min(len(u) - 1, bb)]):
+                    bx, by = float(base_dir[0]), float(base_dir[1])
+                    for c, s in _OPEN_FAN:
+                        probe_orig.append(probe)
+                        probe_dirs.append(np.array([bx * c - by * s, bx * s + by * c], dtype=np.float64))
+                probe_clusters.append((s_idx, ba, bb))
+        if not probe_clusters:
+            return
+        probe_hits = self._guide_cast(np.asarray(probe_orig, dtype=np.float64), np.asarray(probe_dirs, dtype=np.float64), LANE_CAST_FAR)
+        stride = 2 * len(_OPEN_FAN)
+        for idx, (s_idx, ba, bb) in enumerate(probe_clusters):
+            if float(np.max(probe_hits[idx * stride : (idx + 1) * stride])) >= LANE_CAST_FAR - 1e-9:
+                sampled[s_idx][4][ba:bb] = False
+
     def _lanes_many(self, router: Router, polylines: Sequence[np.ndarray], bends_only: Sequence[bool] | None = None) -> list[np.ndarray]:
         """`_lanes` of each polyline: shift routes onto their `lane_side` half along corridors up to `LANE_CORRIDOR_MAX`
         wide and smoothly around outer corners, keeping `body` clearance and thinning collinear runs."""
@@ -1770,7 +1807,7 @@ class NavMeshPlanner(GlobalPlanner):
         prefer = 1.0 if self._lane_side == "left" else -1.0
         scale = self._lane_offset / LANE_OFFSET_M
 
-        sampled: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        sampled: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         for k in todo:
             pts, tans = sample(polylines[k], LANE_SAMPLE_STEP)
             if len(pts) < 3:
@@ -1799,7 +1836,7 @@ class NavMeshPlanner(GlobalPlanner):
             v_out = pts[hi_i] - pts[1:-1]
             win_ang = np.abs(np.arctan2(v_in[:, 0] * v_out[:, 1] - v_in[:, 1] * v_out[:, 0], v_in[:, 0] * v_out[:, 0] + v_in[:, 1] * v_out[:, 1]))
             win_wide[1:-1] = win_ang >= LANE_WIDE_TURN_RAD
-            sampled.append((k, pts, dirs, bends, win_wide, at))
+            sampled.append((k, pts, dirs, bends, win_wide, at, u))
         if not sampled:
             return out
 
@@ -1808,10 +1845,11 @@ class NavMeshPlanner(GlobalPlanner):
         all_dp = self._guide_cast(all_pts, all_dirs, LANE_CAST_FAR)
         all_do = self._guide_cast(all_pts, -all_dirs, LANE_CAST_FAR)
         bounds = np.cumsum([0] + [len(s[1]) for s in sampled]).tolist()
+        self._clear_open_intersections(sampled, all_dp, all_do, bounds)
         bends_fallback: list[int] = []
         verify_items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
 
-        for (k, pts, dirs, bends, win_wide, at), a, b in zip(sampled, bounds[:-1], bounds[1:], strict=True):
+        for (k, pts, dirs, bends, win_wide, at, _), a, b in zip(sampled, bounds[:-1], bounds[1:], strict=True):
             d_pref = all_dp[a:b].copy()
             d_opp = all_do[a:b].copy()
             hit_p = d_pref < LANE_CAST_FAR - 1e-9

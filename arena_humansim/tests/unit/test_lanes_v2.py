@@ -157,3 +157,51 @@ def test_locomotion_recovery_is_gated_in_moving_same_direction_queue(agent_facto
         ext.constrain(pool, 0.05, np.array([False, False]))
         entered_rotate = entered_rotate or (int(ext.mode[0]) == MODE_ROTATE)
     assert entered_rotate
+
+
+def test_enclosed_bend_sweeps_outer_but_open_t_junction_skips_wide_swing(
+    agent_factory: Callable[..., BaseAgent],
+    commands_factory: Callable[..., dict[int, Any]],
+) -> None:
+    # Enclosed 8 m L-bend: corridor runs x in [0, 44], y in [-4, 4] then turns north into x in [36, 44], y in [4, 44]
+    lbend_walls = [
+        ((0.0, -4.0), (44.0, -4.0)),
+        ((44.0, -4.0), (44.0, 44.0)),
+        ((44.0, 44.0), (36.0, 44.0)),
+        ((36.0, 44.0), (36.0, 4.0)),
+        ((36.0, 4.0), (0.0, 4.0)),
+        ((0.0, 4.0), (0.0, -4.0)),
+    ]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_offset=LANE_OFFSET_M)
+    planner.set_walls(lbend_walls)
+    nw_bend = agent_factory(agent_id=1, x=40.0, y=38.0)
+    planner.compute([nw_bend], commands_factory(agent_ids=[1], target=(4.0, 0.0)))
+    bend_pts = np.array([(w.x, w.y) for w in planner.get_cached_paths()[1]])
+    # Enclosed bend sweeps the outer-turn N->W path outward toward the outer wall (away from inner corner (36, 4))
+    assert float(np.max(bend_pts[:, 0][(bend_pts[:, 1] >= -4.0) & (bend_pts[:, 1] <= 4.0)])) > 38.5
+
+    # Open 3-way T-junction: main 12 m hall x in [-50, 50], y in [-6, 6] plus north stem x in [-4, 4], y in [6, 44]
+    tee_walls = [
+        ((-50.0, -6.0), (50.0, -6.0)),
+        ((50.0, -6.0), (50.0, 6.0)),
+        ((50.0, 6.0), (4.0, 6.0)),
+        ((4.0, 6.0), (4.0, 44.0)),
+        ((4.0, 44.0), (-4.0, 44.0)),
+        ((-4.0, 44.0), (-4.0, 6.0)),
+        ((-4.0, 6.0), (-50.0, 6.0)),
+        ((-50.0, 6.0), (-50.0, -6.0)),
+    ]
+    planner.set_walls(tee_walls)
+    planner.forget_agents()
+    n_to_w = agent_factory(agent_id=1, x=1.0, y=40.0)
+    e_to_n = agent_factory(agent_id=2, x=45.0, y=-1.0)
+    planner.compute([n_to_w, e_to_n], {**commands_factory(agent_ids=[1], target=(-45.0, -1.0)), **commands_factory(agent_ids=[2], target=(-1.0, 40.0))})
+    paths = planner.get_cached_paths()
+    nw_pts = np.array([(w.x, w.y) for w in paths[1]])
+    en_pts = np.array([(w.x, w.y) for w in paths[2]])
+    # E->N keeps right-hand/north corner near x > 1.5 without swinging across to the opposite side (x < -1.5) of the stem
+    en_mouth = en_pts[(en_pts[:, 1] >= 2.0) & (en_pts[:, 1] <= 8.0)]
+    assert float(np.min(en_mouth[:, 0])) > 1.0
+    # N->W does not swing east across x > 0 in the mouth before turning west
+    nw_mouth = nw_pts[(nw_pts[:, 1] >= 2.0) & (nw_pts[:, 1] <= 8.0)]
+    assert float(np.max(nw_mouth[:, 0])) < 0.0
