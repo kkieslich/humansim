@@ -362,8 +362,8 @@ def follow_walls(
 
 def _corners(moved: np.ndarray, line: np.ndarray, tangents: np.ndarray, states: np.ndarray, shift: np.ndarray, width: np.ndarray, clearance: Clearance, body: float, far: float, add: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The moved route with its sides, widths, which points moved and each point's place at the full offset, and with
-    `add` the corner of the wall's offset line added where the route turns away from the wall it follows, so that it
-    goes round the outer corner along the wall instead of cutting it."""
+    `add` the corner of the wall's offset line (or tactile guide L-turn vertex) added where the route turns, so that it
+    goes round the corner along the guide instead of cutting a chord."""
     side = np.where(states == 1, 1.0, np.where(states == 2, -1.0, 0.0))
     pts: list[np.ndarray] = []
     on: list[np.ndarray] = []
@@ -372,32 +372,68 @@ def _corners(moved: np.ndarray, line: np.ndarray, tangents: np.ndarray, states: 
     wide: list[float] = []
     changed: list[bool] = []
     n = len(moved)
-    for i in range(n):
+    i = 0
+    while i < n:
         pts.append(moved[i])
         on.append(line[i])
         follows.append(bool(states[i] != 0))
         sides.append(float(side[i]))
         wide.append(float(width[i]))
         changed.append(bool(shift[i] != 0.0))
-        if not add or i == n - 1 or states[i] not in (1, 2) or states[i] != states[i + 1] or shift[i] == 0.0 or shift[i + 1] == 0.0:
-            continue
-        a, b = tangents[i], tangents[i + 1]
-        turn = a[0] * b[1] - a[1] * b[0]
-        if abs(turn) < math.sin(CORNER) or turn * side[i] > 0.0:
-            continue
-        gap = moved[i + 1] - moved[i]
-        u = (gap[0] * b[1] - gap[1] * b[0]) / turn
-        v = (a[0] * gap[1] - a[1] * gap[0]) / turn
-        if not (0.0 < u <= 2.0 * far and 0.0 < v <= 2.0 * far):
-            continue
-        corner = moved[i] + u * a
-        if clearance(corner[None])[0] >= body + CORNER_MARGIN:
-            pts.append(corner)
-            on.append(corner)
-            follows.append(True)
-            sides.append(float(side[i]))
-            wide.append(float(width[i]))
-            changed.append(True)
+        if add and i < n - 1 and states[i] in (3, 4) and states[i + 1] in (3, 4):
+            t0 = tangents[i, 0] * tangents[i + 1, 1] - tangents[i, 1] * tangents[i + 1, 0]
+            if abs(t0) > 1e-3:
+                j = i + 1
+                while j < n - 1 and states[j + 1] in (3, 4):
+                    tj = tangents[j, 0] * tangents[j + 1, 1] - tangents[j, 1] * tangents[j + 1, 0]
+                    if tj * t0 <= 1e-3:
+                        break
+                    j += 1
+                if float(np.max(np.abs(shift[i : j + 1]))) > SMALL:
+                    a, b = tangents[i], tangents[j]
+                    if i > 0 and states[i - 1] in (3, 4):
+                        da = moved[i] - moved[i - 1]
+                        la = float(np.hypot(da[0], da[1]))
+                        if la > 1e-6:
+                            a = da / la
+                    if j + 1 < n and states[j + 1] in (3, 4):
+                        db = moved[j + 1] - moved[j]
+                        lb = float(np.hypot(db[0], db[1]))
+                        if lb > 1e-6:
+                            b = db / lb
+                    turn = a[0] * b[1] - a[1] * b[0]
+                    if abs(turn) >= math.sin(CORNER):
+                        gap = moved[j] - moved[i]
+                        u = (gap[0] * b[1] - gap[1] * b[0]) / turn
+                        v = (a[0] * gap[1] - a[1] * gap[0]) / turn
+                        if 0.0 < u <= 2.0 * far and 0.0 < v <= 2.0 * far:
+                            corner = moved[i] + u * a
+                            if clearance(corner[None])[0] >= body and _legs(np.array([moved[i], corner, moved[j]]), clearance, body).all():
+                                pts.append(corner)
+                                on.append(corner)
+                                follows.append(True)
+                                sides.append(float(side[i]))
+                                wide.append(float(width[i]))
+                                changed.append(True)
+                                i = j
+                                continue
+        elif add and i < n - 1 and states[i] in (1, 2) and states[i] == states[i + 1] and shift[i] != 0.0 and shift[i + 1] != 0.0:
+            a, b = tangents[i], tangents[i + 1]
+            turn = a[0] * b[1] - a[1] * b[0]
+            if abs(turn) >= math.sin(CORNER) and turn * side[i] <= 0.0:
+                gap = moved[i + 1] - moved[i]
+                u = (gap[0] * b[1] - gap[1] * b[0]) / turn
+                v = (a[0] * gap[1] - a[1] * gap[0]) / turn
+                if 0.0 < u <= 2.0 * far and 0.0 < v <= 2.0 * far:
+                    corner = moved[i] + u * a
+                    if clearance(corner[None])[0] >= body + CORNER_MARGIN:
+                        pts.append(corner)
+                        on.append(corner)
+                        follows.append(True)
+                        sides.append(float(side[i]))
+                        wide.append(float(width[i]))
+                        changed.append(True)
+        i += 1
     return np.array(pts), np.array(follows, dtype=bool), np.array(sides), np.array(wide), np.array(changed, dtype=bool), np.array(on)
 
 

@@ -186,3 +186,54 @@ def test_autonomous_node_cools_down_failed_action_and_picks_alternative(agent_fa
 
     node.update()
     assert ran == ["drink", "sit"]
+
+
+def test_narrow_alcove_blocks_antiparallel_u_fold_and_caches_slot_poses(
+    agent_factory: Callable[..., BaseAgent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[P1-5c & Perf #2] A narrow dead-end alcove whose middle leg is shorter than max(base_step, 0.75) never executes
+    a second same-chirality 90-degree fold placing Leg 2 antiparallel on top of Leg 0, and LineFormation caches
+    _slot_poses() across repeated slot_of() queries within a tick until anchor, members, or walls change."""
+    # 1.2 m wide dead-end alcove: back wall x = -2.0, side walls y = +-0.6, open toward +x.
+    alcove_walls = [
+        ((-2.0, -0.6), (-2.0, 0.6)),
+        ((-2.0, 0.6), (4.0, 0.6)),
+        ((-2.0, -0.6), (4.0, -0.6)),
+    ]
+    clearance = Clearance()
+    clearance.set_walls(alcove_walls)
+    agents = {aid: agent_factory(agent_id=aid, x=2.0, y=0.0) for aid in range(1, 7)}
+    anchor = PoseAnchor(fixed=Pose2D(x=0.0, y=0.0, theta=0.0))
+    line = LineFormation(anchor=anchor, agent_lookup=lambda aid: agents.get(aid), base_step=1.0)
+    line.clearance = clearance
+    for aid in range(1, 7):
+        line.on_join(aid)
+
+    targets = line.tick(dt=0.05)
+    # Slot 1 is at (0, 0), Slot 2 is at (-1, 0); hitting back wall x = -2.0 leaves only 0.15 m sideways to y = +-0.6,
+    # which is < max(base_step=1.0, 0.75), so overflow slots must clamp at the back corner instead of U-turning toward +x!
+    for aid in (3, 4, 5, 6):
+        assert targets[aid].x <= -1.55 + 1e-6, f"slot {aid} folded antiparallel back onto Leg 0: {targets[aid]}"
+
+    # Verify _slot_poses() cache avoids redundant raycasts across K slot_of() calls in the same tick.
+    calls = {"n": 0}
+    orig_free = clearance.free
+
+    def counted_free(*args: object, **kwargs: object) -> np.ndarray:
+        calls["n"] += 1
+        return orig_free(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(clearance, "free", counted_free)
+    line._cached_slots_key = None
+    line.tick(dt=0.05)
+    first_tick_calls = calls["n"]
+    assert first_tick_calls > 0
+    for aid in range(1, 7):
+        assert line.slot_of(aid) == targets[aid]
+    assert calls["n"] == first_tick_calls
+
+    # Invalidates when walls change:
+    clearance.set_walls(alcove_walls)
+    _ = line.slot_of(3)
+    assert calls["n"] > first_tick_calls

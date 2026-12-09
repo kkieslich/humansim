@@ -260,3 +260,37 @@ def _verify_set_tactile_paths_service(
     mgr._reset_callback(r_req, ResetSimulation.Response())
     assert mgr._tactile_segments.shape == (0, 4)
     assert mgr._global_planner._tactile_segments.shape == (0, 4)
+
+
+def test_90_degree_l_bend_tactile_path_tracks_true_corner_vertex(
+    agent_factory: Callable[..., BaseAgent],
+) -> None:
+    """[P1-5a] A 90-degree L-bend tactile path offset from the inner wall corner synthesizes the true 90-degree tactile
+    corner intersection vertex and tracks the L-turn within < 0.08 m without cutting a 45-degree diagonal chord."""
+    # 4 m wide L-bend corridor: horizontal arm x in [0, 20], y in [-2, 2]; vertical arm x in [16, 20], y in [-2, 20].
+    # Inner wall corner is at (16.0, 2.0); centerline tactile L-turn corner is at (18.0, 0.0).
+    l_walls: list[Segment] = [
+        ((0.0, -2.0), (20.0, -2.0)),
+        ((20.0, -2.0), (20.0, 20.0)),
+        ((20.0, 20.0), (16.0, 20.0)),
+        ((16.0, 20.0), (16.0, 2.0)),
+        ((16.0, 2.0), (0.0, 2.0)),
+        ((0.0, 2.0), (0.0, -2.0)),
+    ]
+    planner = _make_planner(l_walls, lane_side="left")
+    planner.set_tactile_paths([((1.0, 0.0), (18.0, 0.0)), ((18.0, 0.0), (18.0, 19.0))])
+
+    cane = _cane(agent_factory, 1, 2.0, 0.0)
+    cmd = {1: HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=18.0, y=18.0), desired_velocity=0.75)}
+    planner.compute([cane], cmd)
+
+    raw_pts = np.array([(w.x, w.y) for w in planner.get_cached_paths()[1]])
+    assert float(np.hypot(raw_pts[:, 0] - 18.0, raw_pts[:, 1] - 0.0).min()) < 0.08
+
+    pts = sample(raw_pts, 0.05)[0]
+    in_bend = pts[(pts[:, 0] >= 4.0) & (pts[:, 1] <= 16.0)]
+    assert len(in_bend) > 0
+    # Distance to the L-shaped tactile polyline (1,0)->(18,0)->(18,19) stays < 0.08 m right through the corner!
+    d_horiz = np.where(in_bend[:, 0] <= 18.0, np.abs(in_bend[:, 1] - 0.0), np.hypot(in_bend[:, 0] - 18.0, in_bend[:, 1] - 0.0))
+    d_vert = np.where(in_bend[:, 1] >= 0.0, np.abs(in_bend[:, 0] - 18.0), np.hypot(in_bend[:, 0] - 18.0, in_bend[:, 1] - 0.0))
+    assert float(np.minimum(d_horiz, d_vert).max()) < 0.08

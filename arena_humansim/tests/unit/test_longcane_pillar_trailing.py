@@ -199,3 +199,31 @@ def test_2p4m_corridor_partition_wall_between_two_doorways_is_retained_in_guide_
     along_partition = pts[(pts[:, 0] >= 9.3) & (pts[:, 0] <= 10.7)]
     assert len(along_partition) > 0
     assert along_partition[:, 1] == pytest.approx(-1.5 - 0.42, abs=0.04)
+
+
+def test_open_elevator_u_cabin_and_internal_divider_kiosk_are_excluded_from_guide_rays(
+    agent_factory: Callable[..., BaseAgent],
+) -> None:
+    """[P1-5b] Compact detached open 3-wall elevator U-cabins (2.0 x 2.0 m, free_ends=2) and <= 3.5 m closed kiosks
+    containing internal divider segments are excluded from _guide_rays, while open hall cane routes stay straight."""
+    outer = _box(0.0, -10.0, 40.0, 10.0)
+    # 2.0 x 2.0 m 3-wall open elevator U-cabin (__mech/elevator:*) opening south at y = 1.2:
+    elevator_u_cabin: list[Segment] = [
+        ((10.0, 1.2), (10.0, 3.2)),
+        ((10.0, 3.2), (12.0, 3.2)),
+        ((12.0, 3.2), (12.0, 1.2)),
+    ]
+    # 2.0 x 1.5 m closed kiosk containing both a 0.8 m and a 1.6 m internal divider segment:
+    kiosk_box = _box(22.0, 1.2, 24.0, 2.7)
+    kiosk_dividers: list[Segment] = [((22.6, 1.95), (23.4, 1.95)), ((22.2, 1.6), (23.8, 1.6))]
+    # Freestanding 1.0 m sign board (< MIN_RUN = 1.5 m):
+    short_sign: list[Segment] = [((30.0, 1.5), (31.0, 1.5))]
+
+    planner = _make_planner([*outer, *elevator_u_cabin, *kiosk_box, *kiosk_dividers, *short_sign])
+    # Only the 4 outer hall perimeter walls remain in _guide_rays.
+    assert len(planner._guide_rays().segments) == 4
+
+    cane = _cane(agent_factory, 1, 2.0, 0.0)
+    planner.compute([cane], {1: HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=38.0, y=0.0), desired_velocity=0.75)})
+    pts = np.array([(w.x, w.y) for w in planner.get_cached_paths()[1]])
+    assert np.abs(pts[:, 1]).max() < 0.05

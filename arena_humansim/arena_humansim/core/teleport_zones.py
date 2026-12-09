@@ -709,12 +709,30 @@ class TeleportZones:
         return lx, ly, math.remainder(theta + dest.entry.theta + math.pi - zone.entry.theta, math.tau)
 
     @staticmethod
-    def _occupants(pool: AgentPool, i: int, x: float, y: float) -> list[int]:
-        """Rows other than i that row i standing at x, y would overlap."""
-        n, r = pool.n, float(pool.agent_radius[i])
-        overlap = np.hypot(pool.pos[:n, 0] - x, pool.pos[:n, 1] - y) < pool.agent_radius[:n] + r
-        overlap[i] = False
-        return np.flatnonzero(overlap).tolist()
+    def _occupants(pool: AgentPool, i: int, x: float, y: float, candidates: np.ndarray | None = None) -> list[int]:
+        """Rows other than i that row i standing at x, y would overlap, pre-filtered by stair-landing AABB."""
+        n = pool.n
+        if n <= 1:
+            return []
+        r = float(pool.agent_radius[i])
+        if candidates is None:
+            pos = pool.pos[:n]
+            lim = pool.agent_radius[:n] + r
+            box = (np.abs(pos[:, 0] - x) < lim) & (np.abs(pos[:, 1] - y) < lim)
+            box[i] = False
+            cand = np.flatnonzero(box)
+        else:
+            if not len(candidates):
+                return []
+            pos = pool.pos[candidates]
+            lim = pool.agent_radius[candidates] + r
+            keep = (candidates != i) & (np.abs(pos[:, 0] - x) < lim) & (np.abs(pos[:, 1] - y) < lim)
+            if not keep.any():
+                return []
+            cand = candidates[keep]
+        if not len(cand):
+            return []
+        return cand[np.hypot(pool.pos[cand, 0] - x, pool.pos[cand, 1] - y) < pool.agent_radius[cand] + r].tolist()
 
     def _fits(self, pool: AgentPool, i: int, j: int, landed: Sequence[tuple[float, float, float]]) -> bool:
         """Whether row i can stand where row j stands once j has left: clear of this tick's landings, and of the other agents when it is the larger of the two."""
@@ -910,10 +928,15 @@ class TeleportZones:
                         spots.append((x, y))
         r = float(pool.agent_radius[idx])
         skip = set(fliers)
+        n = pool.n
+        pos_n = pool.pos[:n]
+        pad = pool.agent_radius[:n] + r
+        xs_s, ys_s = [sx for sx, _ in spots], [sy for _, sy in spots]
+        near_landing = np.flatnonzero((pos_n[:, 0] > min(xs_s) - pad) & (pos_n[:, 0] < max(xs_s) + pad) & (pos_n[:, 1] > min(ys_s) - pad) & (pos_n[:, 1] < max(ys_s) + pad))
         for x, y in spots:
             if any(math.hypot(lx - x, ly - y) < lr + r for lx, ly, lr in landed):
                 continue
-            if all(j in skip for j in self._occupants(pool, idx, x, y)):
+            if all(j in skip for j in self._occupants(pool, idx, x, y, near_landing)):
                 return (x, y)
         return None
 

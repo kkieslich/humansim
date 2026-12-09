@@ -145,3 +145,52 @@ def test_low_speed_opposing_velocity_flip_is_damped_below_45_degrees(
         assert float(pool.vel[idx, 0]) >= 0.0
     finally:
         mgr.destroy_node()
+
+
+def test_damp_post_collision_flips_speed_taper_is_c0_continuous_and_occupants_aabb_exact(
+    rclpy_context: None,
+    minimal_scenario: ScenarioConfig,
+    agent_factory: Callable[..., BaseAgent],
+) -> None:
+    """[P2-1b & Perf #4] _damp_post_collision_flips has zero step discontinuity across speed = 0.25/0.30 m/s and
+    prev_speed = 0.01/0.30/0.35 m/s, and TeleportZones._occupants AABB prefilter is exact."""
+    from arena_humansim.core.teleport_zones import TeleportZones
+
+    del rclpy_context
+    mgr = AgentManager()
+    try:
+        mgr._apply_scenario(minimal_scenario)
+        pool = mgr._pool
+        speeds = np.linspace(0.15, 0.35, 2001)
+        out_v = np.zeros((len(speeds), 2), dtype=np.float64)
+        ag = agent_factory(agent_id=1, x=0.0, y=0.0)
+        idx = pool.add_agent(ag)
+        pool.policy_idx[idx] = 0
+        pool.latched[idx] = False
+        for k, sp in enumerate(speeds):
+            pool.prev_vel[idx] = (0.20, 0.0)
+            pool.vel[idx] = (-0.8 * float(sp), 0.6 * float(sp))
+            mgr._damp_post_collision_flips(pool)
+            out_v[k] = pool.vel[idx]
+        jumps = np.hypot(*np.diff(out_v, axis=0).T)
+        # Step spacing is 1e-4 m/s -> continuous output changes by O(1e-4), never a ~0.25 m/s boundary cliff!
+        assert float(jumps.max()) < 2e-3
+
+        # Verify TeleportZones._occupants AABB prefilter matches brute-force Euclidean overlap across 120 random agents.
+        rng = np.random.default_rng(42)
+        for aid in range(2, 122):
+            a = agent_factory(agent_id=aid, x=float(rng.uniform(-5.0, 5.0)), y=float(rng.uniform(-5.0, 5.0)))
+            r_i = pool.add_agent(a)
+            pool.agent_radius[r_i] = float(rng.uniform(0.20, 0.45))
+        for q_idx in range(0, pool.n, 7):
+            qx, qy = float(rng.uniform(-3.0, 3.0)), float(rng.uniform(-3.0, 3.0))
+            got = TeleportZones._occupants(pool, q_idx, qx, qy)
+            r_q = float(pool.agent_radius[q_idx])
+            brute = [
+                j
+                for j in range(pool.n)
+                if j != q_idx and math.hypot(float(pool.pos[j, 0]) - qx, float(pool.pos[j, 1]) - qy) < float(pool.agent_radius[j]) + r_q
+            ]
+            assert got == brute
+    finally:
+        mgr.destroy_node()
