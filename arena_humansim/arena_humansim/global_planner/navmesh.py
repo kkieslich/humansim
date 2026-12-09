@@ -467,6 +467,10 @@ class NavMeshPlanner(GlobalPlanner):
         self._rays()
         self._guide_rays()
         self._free_ends()
+        p0 = np.zeros((2, 2), dtype=np.float64)
+        self._guide_cast(p0, np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64), 1.0)
+        self._router.clearance(p0)
+        self._router._seg_clear(p0, np.array([[0.1, 0.0], [0.0, 0.1]], dtype=np.float64), np.arange(2, dtype=np.int64), 2, self._inflation_radius)
         for climbs, radii in self._prepared.items():
             closed = self._closed_for(climbs)
             if closed:
