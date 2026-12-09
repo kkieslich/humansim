@@ -2041,8 +2041,8 @@ class AgentManager(TimeNode):
                 pool.desired_vel[idx] = speed
 
     def _damp_post_collision_flips(self, pool: AgentPool, pre_collision_vel: np.ndarray | None = None) -> None:
-        """Rate-limit post-collision low-speed (< 0.25 m/s) velocity deflections with C0-continuous excess attenuation so
-        contact separation never kicks a shuffling walker's velocity vector by > 45 deg or introduces a boundary cliff."""
+        """Rate-limit post-collision low-speed velocity deflections with C0-continuous speed and excess tapers so contact
+        separation never kicks a shuffling walker's velocity vector by > 45 deg or introduces a threshold boundary cliff."""
         n = pool.n
         if n == 0:
             return
@@ -2051,8 +2051,8 @@ class AgentManager(TimeNode):
         speed = np.hypot(vel[:, 0], vel[:, 1])
         prev_speed = np.hypot(prev[:, 0], prev[:, 1])
         auto = (pool.policy_idx[:n] >= 0) & (~pool.latched[:n])
-        has_prev = prev_speed > 0.02
-        cand = auto & has_prev & (prev_speed < 0.30) & (speed > 0.02) & (speed < 0.25)
+        speed_taper = np.clip((0.30 - speed) / 0.10, 0.0, 1.0) * np.clip((0.35 - prev_speed) / 0.10, 0.0, 1.0) * np.clip((prev_speed - 0.01) / 0.02, 0.0, 1.0)
+        cand = auto & (speed > 0.0) & (speed_taper > 0.0)
         if pre_collision_vel is not None:
             cand = cand & (np.hypot(vel[:, 0] - pre_collision_vel[:, 0], vel[:, 1] - pre_collision_vel[:, 1]) > 1e-7)
         if not np.any(cand):
@@ -2065,11 +2065,14 @@ class AgentManager(TimeNode):
         over = cand & (excess > 0.0)
         if not np.any(over):
             return
-        # C0-continuous at excess == 0 (factor = cos(0) = 1.0), smoothly reaching 0 at excess >= pi/2.
+        # C0-continuous across excess == 0, delta == +-pi, speed == 0.30, and prev_speed in {0.01, 0.35}.
         new_sp = speed * np.maximum(0.0, np.cos(np.minimum(excess, 0.5 * np.pi)))
         clamped_ang = ref_ang + np.clip(delta, -max_turn, max_turn)
-        vel[over, 0] = new_sp[over] * np.cos(clamped_ang[over])
-        vel[over, 1] = new_sp[over] * np.sin(clamped_ang[over])
+        damped_x = new_sp[over] * np.cos(clamped_ang[over])
+        damped_y = new_sp[over] * np.sin(clamped_ang[over])
+        w = speed_taper[over]
+        vel[over, 0] = vel[over, 0] + w * (damped_x - vel[over, 0])
+        vel[over, 1] = vel[over, 1] + w * (damped_y - vel[over, 1])
 
     def _apply_arrival_damp(self, pool: AgentPool) -> None:
         arrival_damp_step(pool, dt=self._dt, tau_brake=self._arrival_tau_brake)

@@ -77,6 +77,7 @@ class Clearance(WallAware, PoolAware):
 
     def __init__(self) -> None:
         self._grid = WallGrid([])
+        self._walls_rev: int = 0
         self._pool: AgentPool | None = None
         self._warmup()
 
@@ -87,6 +88,7 @@ class Clearance(WallAware, PoolAware):
 
     def set_walls(self, segments: Segments) -> None:
         self._grid = WallGrid(segments)
+        self._walls_rev += 1
 
     def attach(self, pool: AgentPool) -> None:
         self._pool = pool

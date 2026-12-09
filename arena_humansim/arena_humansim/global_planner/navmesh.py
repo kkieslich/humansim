@@ -16,7 +16,7 @@ from arena_humansim.utils.wall_grid import WallGrid, cast_rays
 
 from . import BLOCK_NEAR, LANE_SIDES, STALL_M, GlobalPlanner, PassageCommand, PlanRequest, Robots
 from ._grid import next_waypoint
-from .wall_following import PASSING_GAP, STEP, Shaped, _legs, approach, follow_walls, leave, sample, thin, unspike
+from .wall_following import MIN_RUN, PASSING_GAP, STEP, Shaped, _legs, approach, follow_walls, leave, sample, thin, unspike
 
 SNAP_CACHE = 4096
 #: Priced legs kept between changes of the map, blocked edges, congestion or lanes (`NavMeshPlanner.paths`)
@@ -45,6 +45,11 @@ TRAIL_RAMP = 1.0
 #: Maximum side span [m] of a detached closed wall loop (pillar ring, structural column, freestanding kiosk/dock island)
 #: excluded from shoreline guide walls (`_guide_rays`); open wall segments with free ends are always kept regardless of length
 GUIDE_ISLAND_MAX_SPAN = 3.5
+#: Maximum side span [m], total length [m], and collinear thickness [m] of a detached open interior fixture
+#: (3-wall elevator U-cabin, freestanding L/U barrier, or sub-`MIN_RUN` sign) excluded from `_guide_rays`
+GUIDE_OPEN_ISLAND_MAX_SPAN = 2.5
+GUIDE_OPEN_ISLAND_MAX_LEN = 6.5
+GUIDE_COLLINEAR_TOL = 0.15
 #: A walker with a lane steers at the point furthest ahead on its route, up to `LOOK_AHEAD` [m], that it can head for
 #: without leaving the route by more than `LOOK_CUT` [m], and at one at least `LOOK_MIN` [m] away from itself
 LOOK_AHEAD, LOOK_STEP, LOOK_CUT, LOOK_MIN = 1.5, 0.25, 0.1, 0.5
@@ -762,15 +767,43 @@ class NavMeshPlanner(GlobalPlanner):
                     ys = np.concatenate([arr[:, 1], arr[:, 3]])
                     comp_bbox[r] = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
 
-                keep_roots: set[int] = set()
+                closed_islands: set[int] = set()
+                comp_is_closed: dict[int, bool] = {}
                 for r, adj in comp_adj.items():
                     free_ends = sum(1 for v, nbrs in adj.items() if len(nbrs) <= 1 and v not in tjunc_vertices)
                     is_closed = len(adj) >= 3 and free_ends == 0
+                    comp_is_closed[r] = is_closed
                     x0, y0, x1, y1 = comp_bbox[r]
-                    encloses_other = any(o != r and x0 < ox0 and y0 < oy0 and ox1 < x1 and oy1 < y1 for o, (ox0, oy0, ox1, oy1) in comp_bbox.items())
-                    is_detached_island = is_closed and max(x1 - x0, y1 - y0) <= GUIDE_ISLAND_MAX_SPAN and not encloses_other
-                    if not is_detached_island:
-                        keep_roots.add(r)
+                    span = max(x1 - x0, y1 - y0)
+                    # Only treat `r` as an outer room boundary when its span exceeds GUIDE_ISLAND_MAX_SPAN (so a <= 3.5 m
+                    # closed kiosk box containing an internal divider segment remains a detached interior island).
+                    is_outer_room = span > GUIDE_ISLAND_MAX_SPAN and any(o != r and x0 < ox0 and y0 < oy0 and ox1 < x1 and oy1 < y1 for o, (ox0, oy0, ox1, oy1) in comp_bbox.items())
+                    if is_closed and span <= GUIDE_ISLAND_MAX_SPAN and not is_outer_room:
+                        closed_islands.add(r)
+
+                keep_roots: set[int] = set()
+                for r in comp_adj:
+                    if r in closed_islands:
+                        continue
+                    x0, y0, x1, y1 = comp_bbox[r]
+                    if any(o != r and comp_bbox[o][0] - scale <= x0 and comp_bbox[o][1] - scale <= y0 and x1 <= comp_bbox[o][2] + scale and y1 <= comp_bbox[o][3] + scale for o in closed_islands):
+                        continue
+                    span = max(x1 - x0, y1 - y0)
+                    arr = segs[comp_segs[r]]
+                    vecs = arr[:, 2:] - arr[:, :2]
+                    lens = np.hypot(vecs[:, 0], vecs[:, 1])
+                    total_len = float(lens.sum())
+                    if not comp_is_closed[r]:
+                        if total_len < MIN_RUN:
+                            continue
+                        if span <= GUIDE_OPEN_ISLAND_MAX_SPAN and total_len <= GUIDE_OPEN_ISLAND_MAX_LEN:
+                            longest = int(np.argmax(lens))
+                            ux, uy = float(vecs[longest, 0] / lens[longest]), float(vecs[longest, 1] / lens[longest])
+                            comp_pts = np.vstack([arr[:, :2], arr[:, 2:]]) - arr[0, :2]
+                            perp = -comp_pts[:, 0] * uy + comp_pts[:, 1] * ux
+                            if float(perp.max() - perp.min()) > GUIDE_COLLINEAR_TOL:
+                                continue
+                    keep_roots.add(r)
 
                 kept = np.array([segs[i] for i in range(m) if c_find(i) in keep_roots], dtype=np.float64).reshape(-1, 4)
                 self._guide_grid = (self._wall_segments, WallGrid(kept))

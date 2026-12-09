@@ -25,6 +25,7 @@ def fold_line_slots(
     spacings: Sequence[float],
     clearance: Clearance | None = None,
     wall_margin: float = LINE_WALL_MARGIN,
+    base_step: float | None = None,
 ) -> list[Pose2D]:
     """Lay queue slots backward from ``front_pose`` along ``theta + pi``, folding 90 degrees along walls when ``clearance``
     shows a wall closer than ``wall_margin`` ahead so no queue slot or approach target projects across a solid wall."""
@@ -48,6 +49,8 @@ def fold_line_slots(
     grow_yaw = front_pose.theta + math.pi
     face_yaw = front_pose.theta
     prev_grow: float | None = None
+    leg_len = 0.0
+    min_u_leg = max(float(base_step if base_step is not None else min(spacings)), 0.75)
     poses: list[Pose2D] = []
     for step in spacings:
         rem = float(step)
@@ -61,10 +64,12 @@ def fold_line_slots(
             if avail >= rem - 1e-9:
                 x += rem * ux
                 y += rem * uy
+                leg_len += rem
                 rem = 0.0
                 break
             x += avail * ux
             y += avail * uy
+            leg_len += avail
             rem -= avail
             cands = (grow_yaw + 0.5 * math.pi, grow_yaw - 0.5 * math.pi)
             dirs = np.array([[math.cos(c), math.sin(c)] for c in cands], dtype=np.float64)
@@ -75,11 +80,18 @@ def fold_line_slots(
                 non_rev = [i for i, c in enumerate(cands) if abs(math.remainder(c - rev, math.tau)) > 0.5 and float(frees[i]) > wall_margin + 0.25]
                 if len(non_rev) == 1:
                     best_idx = non_rev[0]
+                elif leg_len < min_u_leg and abs(math.remainder(cands[best_idx] - rev, math.tau)) <= 0.5:
+                    other_idx = 1 - best_idx
+                    if float(frees[other_idx]) <= wall_margin + 0.05:
+                        rem = 0.0
+                        break
+                    best_idx = other_idx
             if float(frees[best_idx]) <= wall_margin + 0.05:
                 rem = 0.0
                 break
             prev_grow = grow_yaw
             grow_yaw = cands[best_idx]
+            leg_len = 0.0
             face_yaw = math.remainder(grow_yaw + math.pi, math.tau)
         poses.append(Pose2D(x=x, y=y, theta=face_yaw))
     return poses
@@ -127,6 +139,8 @@ class LineFormation(Formation):
         self._point_step = (base_step if point_step is None else point_step) * formation_scale
         self._cached_front_key: tuple[float, float, float] | None = None
         self._cached_front_pose: Pose2D | None = None
+        self._cached_slots_key: tuple[object, ...] | None = None
+        self._cached_slot_poses: list[Pose2D] | None = None
 
     def _front_pose(self, anchor_pose: Pose2D) -> Pose2D:
         key = (anchor_pose.x, anchor_pose.y, anchor_pose.theta)
@@ -162,14 +176,20 @@ class LineFormation(Formation):
         if participant and self._points and None in self._points:
             self._slots = [s for s in self._slots if s.agent_id != agent_id]
             self._points[self._free_point_for(agent_id)] = agent_id
+            self._cached_slots_key = None
+            self._cached_slot_poses = None
             return
         if any(s.agent_id == agent_id for s in self._slots):
             return
         self._slots.append(_Slot(agent_id=agent_id, target=Pose2D(), prev_target=Pose2D()))
+        self._cached_slots_key = None
+        self._cached_slot_poses = None
 
     def on_leave(self, agent_id: int) -> None:
         self._points = [None if p == agent_id else p for p in self._points]
         self._slots = [s for s in self._slots if s.agent_id != agent_id]
+        self._cached_slots_key = None
+        self._cached_slot_poses = None
 
     def _point_poses(self) -> list[Pose2D]:
         front = self._front_pose(self.anchor.pose())
@@ -189,10 +209,28 @@ class LineFormation(Formation):
     def _slot_poses(self) -> list[Pose2D]:
         anchor_pose = self.anchor.pose()
         front_target = self._front_pose(anchor_pose)
-        if self._points:
-            # the waiting line starts one step behind the row of use points
-            return fold_line_slots(front_target, [self._spacing_for(slot.agent_id) for slot in self._slots], self.clearance)
-        return [front_target, *fold_line_slots(front_target, [self._spacing_for(slot.agent_id) for slot in self._slots[1:]], self.clearance)]
+        spacings = [self._spacing_for(slot.agent_id) for slot in (self._slots if self._points else self._slots[1:])]
+        walls_rev = getattr(self.clearance, "_walls_rev", -1) if self.clearance is not None else None
+        grid_ref = getattr(self.clearance, "_grid", None) if self.clearance is not None else None
+        key = (
+            front_target.x,
+            front_target.y,
+            front_target.theta,
+            bool(self._points),
+            tuple(slot.agent_id for slot in self._slots),
+            tuple(spacings),
+            self.clearance,
+            walls_rev,
+            grid_ref,
+        )
+        if key == self._cached_slots_key and self._cached_slot_poses is not None:
+            return list(self._cached_slot_poses)
+        step_floor = self.base_step * self.formation_scale
+        folded = fold_line_slots(front_target, spacings, self.clearance, base_step=step_floor)
+        poses = folded if self._points else [front_target, *folded]
+        self._cached_slots_key = key
+        self._cached_slot_poses = poses
+        return list(poses)
 
     def _anchors_front(self) -> bool:
         return not self._points and isinstance(self.anchor, AgentAnchor) and self.anchor.agent_id == self._slots[0].agent_id
