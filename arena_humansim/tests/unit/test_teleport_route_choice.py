@@ -403,39 +403,6 @@ def test_path_costs_are_the_path_costs_one_by_one(planner: NavMeshPlanner) -> No
     assert planner.path_costs(paths)[0] > 12.0
 
 
-def _lanes_one_by_one(planner: NavMeshPlanner, router: object, polyline: np.ndarray) -> np.ndarray:
-    """jazzy's `NavMeshPlanner._lanes` for one route (59d217a), the reference of `_lanes_many`."""
-    from arena_humansim.global_planner.navmesh import LANE_WALL_GAP, MIN_BODY_RADIUS
-    from arena_humansim.utils.router import VERIFY_EPS
-
-    if planner._lane_side == "none" or planner._lane_offset <= 0.0 or len(polyline) < 3 or router.r < planner._inflation_radius - 1e-9:  # type: ignore[attr-defined]
-        return polyline
-    body = max(router.r - planner._margin, MIN_BODY_RADIUS) + LANE_WALL_GAP  # type: ignore[attr-defined]
-    sign = 1.0 if planner._lane_side == "right" else -1.0
-    d = np.diff(polyline, axis=0)
-    d /= np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-9)[:, None]
-    normals = sign * np.column_stack([d[:, 1], -d[:, 0]])
-    n = normals[:-1] + normals[1:]
-    length = np.hypot(n[:, 0], n[:, 1])
-    n = np.where(length[:, None] > 1e-6, n / np.maximum(length, 1e-9)[:, None], normals[:-1])
-    inner = polyline[1:-1]
-    moved = inner.copy()
-    settled = np.zeros(len(inner), dtype=bool)
-    for share in (1.0, 0.5):
-        cand = inner + n * (planner._lane_offset * share)
-        fits = ~settled & (router.clearance(cand) >= body)  # type: ignore[attr-defined]
-        moved[fits] = cand[fits]
-        settled |= fits
-    if not settled.any():
-        return polyline
-    out = polyline.copy()
-    out[1:-1] = moved
-    if router._clear_many([out])[0] >= body - VERIFY_EPS:  # type: ignore[attr-defined]
-        return out
-    out[1:-1] = inner + (moved - inner) * 0.5
-    return out if router._clear_many([out])[0] >= body - VERIFY_EPS else polyline  # type: ignore[attr-defined]
-
-
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_lane_shifts_of_many_routes_at_once_are_those_one_by_one(side: str) -> None:
     planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, lane_side=side, lane_offset=0.4)
@@ -446,11 +413,11 @@ def test_lane_shifts_of_many_routes_at_once_are_those_one_by_one(side: str) -> N
     starts = [Pose2D(x=float(rng.uniform(1.0, 9.0)), y=float(rng.uniform(1.0, 9.0))) for _ in range(30)]
     starts += [Pose2D(x=float(rng.uniform(21.0, 29.0)), y=float(rng.uniform(1.0, 9.0))) for _ in range(30)]
     found = [np.array([(p.x, p.y) for p in path]) for path in planner.paths([(s, IN_B if s.x < 15.0 else IN_A) for s in starts]) if path]
-    # the routes over the corridor turn four corners; straight and two-point ones stay as they are
+    # the routes over the corridor turn four corners; a short two-point step outside stays as it is
     polylines = [*found, *(np.array([(4.5, y), (4.5, 14.0), (14.0, 20.5), (24.5, 14.0), (24.5, 8.0)]) for y in (2.0, 5.0)), np.array([(1.0, 1.0), (2.0, 2.0)])]
     assert sum(len(p) >= 3 for p in polylines) > 20
     many = planner._lanes_many(router, polylines)
     for polyline, batched in zip(polylines, many, strict=True):
-        alone = _lanes_one_by_one(planner, router, polyline)
+        alone = planner._lanes(router, polyline)
         assert batched.tobytes() == alone.tobytes()
     assert any(not np.array_equal(b, p) for b, p in zip(many, polylines, strict=True))

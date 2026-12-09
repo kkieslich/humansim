@@ -14,9 +14,9 @@ from arena_humansim.utils.router import VERIFY_EPS, Router
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D, Segments
 from arena_humansim.utils.wall_grid import WallGrid, cast_rays
 
-from . import BLOCK_NEAR, LANE_SIDES, STALL_M, GlobalPlanner, PassageCommand, PlanRequest, Robots
+from . import BLOCK_NEAR, LANE_OFFSET_M, LANE_SIDES, STALL_M, GlobalPlanner, PassageCommand, PlanRequest, Robots
 from ._grid import next_waypoint
-from .wall_following import MIN_RUN, PASSING_GAP, STEP, Shaped, _legs, approach, follow_walls, leave, sample, thin, unspike
+from .wall_following import MIN_RUN, PASSING_GAP, RAMP, STEP, Shaped, _along, _bridge, _edges, _runs, _spread, approach, follow_walls, leave, sample, thin, unspike
 
 SNAP_CACHE = 4096
 #: Priced legs kept between changes of the map, blocked edges, congestion or lanes (`NavMeshPlanner.paths`)
@@ -82,7 +82,11 @@ WIDEST_BODY = 0.8
 #: route moves over by `SIDE_RAMP` sideways per metre at most and is on the side `SIDE_LEAD` [m] before and after the
 #: stretch, so it comes in and leaves straight. 1.8 m: "will allow two wheelchair users to pass each other" (Singapore BCA
 #: Code on Accessibility 2019, 4.2.1.2); wider the bodies pass anywhere. The rest are our choices.
-SIDE_WIDTH, SIDE_ADULT, SIDE_GAP, SIDE_RAMP, SIDE_LEAD = 1.8, 0.5, 0.1, 0.5, 1.5
+SIDE_WIDTH, SIDE_WIDTH_HI, SIDE_LO_RAMP, SIDE_ADULT, SIDE_GAP, SIDE_RAMP, SIDE_LEAD = 1.8, 2.0, 0.25, 0.5, 0.1, 0.5, 1.5
+#: Directional lane keeping applies inside corridors up to this width [m], sampled every `LANE_SAMPLE_STEP` [m]
+LANE_CORRIDOR_MIN, LANE_CORRIDOR_MAX, LANE_CAST_FAR, LANE_SAMPLE_STEP, LANE_TURN_RAD, LANE_WIDE_TURN_RAD, LANE_BRIDGE_M, LANE_ALONG_CORR, LANE_CORR_MIN_RUN = 2.2, 6.5, 16.0, 2.0, 0.05, 0.95, 2.2, 0.4, 3.0
+#: Relative path slowdown increase since planning that triggers route replanning on the congestion tick, sampled every `CONGESTION_SAMPLE_STEP` [m]
+CONGESTION_REPLAN_DELTA, CONGESTION_SAMPLE_STEP = 0.30, 3.0
 #: A walker waiting for its turn stops with its body middle this far before the narrow stretch [m]
 TURN_HOLD = 1.0
 #: Routes are measured for narrow stretches at points this far apart [m]; a stretch's width at a point is its narrowest
@@ -254,6 +258,8 @@ class NavMeshPlanner(GlobalPlanner):
         self._congestion_interval = congestion_interval
         self._slowdown: np.ndarray | None = None
         self._congestion_tick = 0
+        self._congestion_updated = False
+        self._route_slow: dict[int, float] = {}
         self._inflation_radius = inflation_radius
         self._comfort_radius = comfort_radius
         self._margin = clearance_margin
@@ -605,13 +611,17 @@ class NavMeshPlanner(GlobalPlanner):
 
     def compute(self, agents, high_level_commands):  # noqa: ANN001, ANN201 - as GlobalPlanner.compute
         agents = list(agents)
+        present = {a.state.agent_id for a in agents}
         if self._routed:
-            present = {a.state.agent_id for a in agents}
             self._routed = {aid: key for aid, key in self._routed.items() if aid in present}
+        if self._route_slow:
+            self._route_slow = {aid: slow for aid, slow in self._route_slow.items() if aid in present}
+        self._congestion_updated = False
         if self._router is not None and self._congestion_interval > 0.0:
             self._congestion_tick += 1
             if self._congestion_tick >= max(1, round(self._congestion_interval / self._dt)):
                 self._congestion_tick = 0
+                self._congestion_updated = True
                 self._set_slowdown(self._slowdown_at(np.array([(a.state.pose.x, a.state.pose.y) for a in agents], dtype=np.float64).reshape(-1, 2)))
                 for nogo in self._nogo.values():
                     self._nogo_congestion(nogo)
@@ -632,7 +642,23 @@ class NavMeshPlanner(GlobalPlanner):
                 length = float(getattr(getattr(params, "locomotion", None), "footprint_length", 0.0) or 0.0)
                 self._manners[agent.state.agent_id] = (trailing if trailing is not None else WallTrailing(), passage if passage is not None else Passage(), max(length / 2.0, float(params.agent_radius)))
         self._sides = {agent.state.agent_id for agent in agents if self._cannot_sidestep(agent)}
-        goals = super().compute(agents, high_level_commands)
+        prev_paths = {aid: entry[1] for aid, entry in self._path_cache.items()}
+        try:
+            goals = super().compute(agents, high_level_commands)
+        finally:
+            self._congestion_updated = False
+        if self._congestion_interval > 0.0 and self._router is not None:
+            fresh = [(aid, entry[1]) for aid, entry in self._path_cache.items() if len(entry[1]) >= 2 and prev_paths.get(aid) is not entry[1]]
+            if fresh:
+                if self._slowdown is None:
+                    for aid, _ in fresh:
+                        self._route_slow[aid] = 1.0
+                else:
+                    fresh_paths = [wp for _, wp in fresh]
+                    for (aid, wp), cost in zip(fresh, self.path_costs(fresh_paths), strict=True):
+                        length = GlobalPlanner.path_cost(self, wp)
+                        if length > 1e-6:
+                            self._route_slow[aid] = cost / length
         if self._blockers or self._rounded:
             self._reroute(agents, goals, high_level_commands)
         self._commands = {}
@@ -854,47 +880,125 @@ class NavMeshPlanner(GlobalPlanner):
         locomotion = getattr(getattr(agent, "params", None), "locomotion", None)
         return bool(getattr(locomotion, "active", False)) and getattr(locomotion, "kinematics", 0) == KINEMATICS.index("along_heading")
 
+    @staticmethod
+    def _steady_wall(d: np.ndarray, hit: np.ndarray, gap: np.ndarray) -> np.ndarray:
+        chg = np.abs(np.diff(d)) / gap
+        s = np.ones(len(d), dtype=bool)
+        s[1:] &= chg <= LANE_ALONG_CORR
+        s[:-1] &= chg <= LANE_ALONG_CORR
+        return s & hit
+
+    @staticmethod
+    def _shift_verified_many(router: Router, items: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]], body: float) -> list[np.ndarray | None]:
+        """Batched `_shift_verified`: move each `(points, dirs, shift)` keeping `body` clearance via `router._seg_clear`."""
+        n_items = len(items)
+        out: list[np.ndarray | None] = [None] * n_items
+        active: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for idx, (pts, dirs, shift) in enumerate(items):
+            s = shift.copy()
+            s[0] = s[-1] = 0.0
+            if len(pts) < 2 or not s.any():
+                continue
+            gap = np.diff(_along(pts))
+            orig = np.diff(pts, axis=0)
+            active.append((idx, pts, dirs, s, gap, orig, orig[:, 0] ** 2 + orig[:, 1] ** 2))
+        for _ in range(4):
+            if not active:
+                break
+            all_moved = [pts + s[:, None] * dirs for _, pts, dirs, s, _, _, _ in active]
+            n_pts = sum(len(m) for m in all_moved)
+            pt_stack = np.vstack(all_moved)
+            s_stack = np.concatenate([s for _, _, _, s, _, _, _ in active])
+            pt_tight = np.zeros(n_pts, dtype=bool)
+            nz = s_stack > 0.0
+            if nz.any():
+                pt_tight[nz] = router.clearance(pt_stack[nz]) < body
+            nz_segs = [(s[:-1] > 0.0) | (s[1:] > 0.0) for _, _, _, s, _, _, _ in active]
+            a_list = [m[:-1][nz_s] for m, nz_s in zip(all_moved, nz_segs, strict=True) if nz_s.any()]
+            b_list = [m[1:][nz_s] for m, nz_s in zip(all_moved, nz_segs, strict=True) if nz_s.any()]
+            if a_list:
+                A = np.vstack(a_list)
+                B = np.vstack(b_list)
+                nz_seg_d, _ = router._seg_clear(A, B, np.arange(len(A), dtype=np.int64), len(A), body)
+            else:
+                nz_seg_d = np.empty(0, dtype=np.float64)
+            pt_b = 0
+            seg_b = 0
+            next_active = []
+            for item_pos, item in enumerate(active):
+                idx, pts, dirs, s, gap, orig, orig_sq = item
+                np_i = len(pts)
+                nz_s = nz_segs[item_pos]
+                k_nz = int(nz_s.sum())
+                m = all_moved[item_pos]
+                seg = np.diff(m, axis=0)
+                cut = np.zeros(np_i - 1, dtype=bool)
+                if k_nz:
+                    cut[nz_s] = nz_seg_d[seg_b : seg_b + k_nz] < body
+                    seg_b += k_nz
+                fold = (seg[:, 0] * orig[:, 0] + seg[:, 1] * orig[:, 1]) <= 0.1 * orig_sq
+                bad = cut | fold
+                tight = pt_tight[pt_b : pt_b + np_i].copy()
+                tight[:-1] |= bad
+                tight[1:] |= bad
+                tight &= s > 0.0
+                pt_b += np_i
+                if not tight.any():
+                    if s.any():
+                        keep = np.ones(np_i, dtype=bool)
+                        if np_i >= 3:
+                            a, b = m[1:-1] - m[:-2], m[2:] - m[1:-1]
+                            keep[1:-1] = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]) > 1e-6 * np.maximum(np.hypot(*a.T) * np.hypot(*b.T), 1e-12)
+                        out[idx] = m[keep]
+                    continue
+                s = np.where(tight, 0.5 * s, s)
+                s[s < 0.02] = 0.0
+                for i in range(1, np_i):
+                    s[i] = min(s[i], s[i - 1] + RAMP * gap[i - 1])
+                for i in range(np_i - 2, -1, -1):
+                    s[i] = min(s[i], s[i + 1] + RAMP * gap[i])
+                if s.any():
+                    next_active.append((idx, pts, dirs, s, gap, orig, orig_sq))
+            active = next_active
+        return out
+
+    @classmethod
+    def _shift_verified(cls, router: Router, points: np.ndarray, dirs: np.ndarray, shift: np.ndarray, body: float) -> np.ndarray | None:
+        """Move `points` along `dirs` by `shift` keeping `body` clearance."""
+        return cls._shift_verified_many(router, [(points, dirs, shift)], body)[0]
+
     def _keep_side(self, agent_id: int, router: Router, polyline: np.ndarray) -> np.ndarray:
-        """The route of an agent that cannot step aside, on its lane side through the stretches narrower than
-        `SIDE_WIDTH` that it and an adult fit side by side (`SIDE_GAP` from the jamb on that side), so that one coming the
-        other way can pass. Where the floor does not allow the full move it moves less; without a lane side, as it is."""
+        """Keep an agent that cannot step aside (`along_heading`) on its lane side through narrow stretches (`<= SIDE_WIDTH_HI`),
+        tapering continuously at both the lower fit limit (`2 * radius + SIDE_ADULT + PASS_GAP`) and the upper width limit
+        (`SIDE_WIDTH .. SIDE_WIDTH_HI`), without overshooting `radius + SIDE_GAP` from the wall on that side."""
         prefer = {"right": -1.0, "left": 1.0}.get(self._lane_side, 0.0)
         if prefer == 0.0 or len(polyline) < 2:
             return polyline
         radius = max(self._radius_of(agent_id), MIN_BODY_RADIUS)
-        way = self._turn_way([Pose2D(x=float(x), y=float(y)) for x, y in polyline], SIDE_WIDTH)
-        stretches = [(narrow, width) for narrow, width in way.narrows if width >= 2.0 * radius + SIDE_ADULT + PASS_GAP]
+        w_min = 2.0 * radius + SIDE_ADULT + PASS_GAP
+        way = self._turn_way([Pose2D(x=float(x), y=float(y)) for x, y in polyline], SIDE_WIDTH_HI)
+        stretches = [(narrow, width) for narrow, width in way.narrows if width > w_min and width < SIDE_WIDTH_HI]
         if not stretches:
             return polyline
         points, tangents = sample(polyline, TURN_STEP)
-        at = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(points, axis=0).T))])
+        at = _along(points)
         shift = np.zeros(len(points))
         for narrow, width in stretches:
-            full = width / 2.0 - radius - SIDE_GAP
+            lo = min(max((width - w_min) / SIDE_LO_RAMP, 0.0), 1.0)
+            hi = min(max((SIDE_WIDTH_HI - width) / (SIDE_WIDTH_HI - SIDE_WIDTH), 0.0), 1.0)
+            full = max(width / 2.0 - radius - SIDE_GAP, 0.0) * min(lo, hi)
+            if full <= 0.0:
+                continue
             reach = np.maximum(np.maximum(narrow.start - SIDE_LEAD - at, at - narrow.end - SIDE_LEAD), 0.0)
             shift = np.maximum(shift, np.maximum(full - SIDE_RAMP * reach, 0.0))
         shift[0] = shift[-1] = 0.0
         if not shift.any():
             return polyline
-        left = np.column_stack([-tangents[:, 1], tangents[:, 0]])
-        body = radius + LANE_WALL_GAP
-        for _ in range(8):
-            moved = points + prefer * shift[:, None] * left
-            tight = router.clearance(moved) < body
-            cut = ~_legs(moved, router.clearance, body)
-            tight |= np.concatenate([[False], cut]) | np.concatenate([cut, [False]])
-            tight &= shift > 0.0
-            if not tight.any():
-                break
-            shift = np.where(tight, 0.5 * shift, shift)
-            shift[shift < 0.02] = 0.0
-        else:
-            return polyline
-        moved = points + prefer * shift[:, None] * left
-        keep = np.ones(len(moved), dtype=bool)
-        a, b = moved[1:-1] - moved[:-2], moved[2:] - moved[1:-1]
-        keep[1:-1] = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]) > 1e-6 * np.maximum(np.hypot(*a.T) * np.hypot(*b.T), 1e-12)
-        return moved[keep]
+        dirs = prefer * np.column_stack([-tangents[:, 1], tangents[:, 0]])
+        d_side = self._cast(points, dirs, SIDE_WIDTH_HI)
+        shift = np.minimum(shift, np.maximum(d_side - (radius + SIDE_GAP), 0.0))
+        moved = self._shift_verified(router, points, dirs, shift, radius + LANE_WALL_GAP)
+        return polyline if moved is None else moved
 
     def _from_here(self, router: Router, agent_id: int, agent_pos: Pose2D, polyline: np.ndarray) -> np.ndarray:
         """`polyline` starting where the agent stands instead of where the router moved its start off a wall: a walker in
@@ -1542,8 +1646,8 @@ class NavMeshPlanner(GlobalPlanner):
         samples = np.column_stack([np.interp(at, along, pts[:, 0]), np.interp(at, along, pts[:, 1])])
         return float(length * np.mean(self._weidmann(self._crowd.query_ball_point(samples, CONGESTION_RADIUS, return_length=True))))
 
-    def path_costs(self, paths: Sequence[Sequence[Pose2D]]) -> list[float]:
-        """`path_cost` of each path, the crowd around the sample points of all of them counted in one query."""
+    def path_costs(self, paths: Sequence[Sequence[Pose2D]], step: float = PATH_COST_STEP) -> list[float]:
+        """`path_cost` of each path, the crowd around points every `step` along all of them counted in one query."""
         lengths = [GlobalPlanner.path_cost(self, path) for path in paths]
         if self._slowdown is None or self._crowd is None:
             return lengths
@@ -1553,7 +1657,7 @@ class NavMeshPlanner(GlobalPlanner):
                 continue
             pts = np.array([(p.x, p.y) for p in path], dtype=np.float64)
             along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
-            at = np.arange(PATH_COST_STEP / 2.0, along[-1], PATH_COST_STEP)
+            at = np.arange(step / 2.0, along[-1], step)
             if not len(at):
                 at = np.array([along[-1] / 2.0])
             weighed.append(k)
@@ -1595,11 +1699,9 @@ class NavMeshPlanner(GlobalPlanner):
         or not at all. The ends stay. A body-radius route (`_escape`) keeps no lane."""
         return self._lanes_many(router, [polyline])[0]
 
-    def _lanes_many(self, router: Router, polylines: Sequence[np.ndarray]) -> list[np.ndarray]:
-        """`_lanes` of each polyline, the walls looked up for the corners and the shifted routes of all of them at once."""
+    def _lanes_bends(self, router: Router, polylines: Sequence[np.ndarray]) -> list[np.ndarray]:
+        """Vertex-only corner lane shift (06b4221 behavior), preserved for `wall_trailing` long-cane routes."""
         out = list(polylines)
-        if self._lane_side == "none" or self._lane_offset <= 0.0 or router.r < self._inflation_radius - 1e-9:
-            return out
         todo = [k for k, polyline in enumerate(polylines) if len(polyline) >= 3]
         if not todo:
             return out
@@ -1642,11 +1744,151 @@ class NavMeshPlanner(GlobalPlanner):
                 out[k] = half
         return out
 
+    def _lanes_many(self, router: Router, polylines: Sequence[np.ndarray], bends_only: Sequence[bool] | None = None) -> list[np.ndarray]:
+        """`_lanes` of each polyline: shift routes onto their `lane_side` half along corridors up to `LANE_CORRIDOR_MAX`
+        wide and smoothly around outer corners, keeping `body` clearance and thinning collinear runs."""
+        out = list(polylines)
+        if self._lane_side == "none" or self._lane_offset <= 0.0 or router.r < self._inflation_radius - 1e-9:
+            return out
+        if bends_only is not None and any(bends_only):
+            b_idx = [k for k, is_b in enumerate(bends_only) if is_b]
+            for k, shifted in zip(b_idx, self._lanes_bends(router, [polylines[k] for k in b_idx]), strict=True):
+                out[k] = shifted
+            non_b = [k for k, is_b in enumerate(bends_only) if not is_b]
+            if non_b:
+                for k, shifted in zip(non_b, self._lanes_many(router, [polylines[k] for k in non_b]), strict=True):
+                    out[k] = shifted
+            return out
+        todo = [k for k, polyline in enumerate(polylines) if len(polyline) >= 2]
+        if not todo:
+            return out
+        body = max(router.r - self._margin, MIN_BODY_RADIUS) + LANE_WALL_GAP
+        prefer = 1.0 if self._lane_side == "left" else -1.0
+        scale = self._lane_offset / LANE_OFFSET_M
+
+        sampled: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for k in todo:
+            pts, tans = sample(polylines[k], LANE_SAMPLE_STEP)
+            if len(pts) < 3:
+                continue
+            segs = np.diff(pts, axis=0)
+            lens = np.hypot(segs[:, 0], segs[:, 1])
+            u = segs / np.maximum(lens, 1e-9)[:, None]
+            left = prefer * np.column_stack([-tans[:, 1], tans[:, 0]])
+            dirs = left.copy()
+            bends = np.zeros(len(pts), dtype=bool)
+            win_wide = np.zeros(len(pts), dtype=bool)
+            at = _along(pts)
+            cross = u[:-1, 0] * u[1:, 1] - u[:-1, 1] * u[1:, 0]
+            dot = u[:-1, 0] * u[1:, 0] + u[:-1, 1] * u[1:, 1]
+            ang = np.abs(np.arctan2(cross, dot))
+            bends[1:-1] = ang > LANE_TURN_RAD
+            n_in = prefer * np.column_stack([-u[:-1, 1], u[:-1, 0]])
+            n_out = prefer * np.column_stack([-u[1:, 1], u[1:, 0]])
+            bis = n_in + n_out
+            blen = np.hypot(bis[:, 0], bis[:, 1])
+            bis_u = np.where(blen[:, None] > 1e-6, bis / np.maximum(blen, 1e-9)[:, None], n_in)
+            dirs[1:-1] = np.where(bends[1:-1, None], bis_u, dirs[1:-1])
+            lo_i = np.maximum(0, np.searchsorted(at, at[1:-1] - 3.0) - 1)
+            hi_i = np.minimum(len(pts) - 1, np.searchsorted(at, at[1:-1] + 3.0))
+            v_in = pts[1:-1] - pts[lo_i]
+            v_out = pts[hi_i] - pts[1:-1]
+            win_ang = np.abs(np.arctan2(v_in[:, 0] * v_out[:, 1] - v_in[:, 1] * v_out[:, 0], v_in[:, 0] * v_out[:, 0] + v_in[:, 1] * v_out[:, 1]))
+            win_wide[1:-1] = win_ang >= LANE_WIDE_TURN_RAD
+            sampled.append((k, pts, dirs, bends, win_wide, at))
+        if not sampled:
+            return out
+
+        all_pts = np.vstack([s[1] for s in sampled])
+        all_dirs = np.vstack([s[2] for s in sampled])
+        all_dp = self._guide_cast(all_pts, all_dirs, LANE_CAST_FAR)
+        all_do = self._guide_cast(all_pts, -all_dirs, LANE_CAST_FAR)
+        bounds = np.cumsum([0] + [len(s[1]) for s in sampled]).tolist()
+        bends_fallback: list[int] = []
+        verify_items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+
+        for (k, pts, dirs, bends, win_wide, at), a, b in zip(sampled, bounds[:-1], bounds[1:], strict=True):
+            d_pref = all_dp[a:b].copy()
+            d_opp = all_do[a:b].copy()
+            hit_p = d_pref < LANE_CAST_FAR - 1e-9
+            hit_o = d_opp < LANE_CAST_FAR - 1e-9
+            gap = np.maximum(np.diff(at), 1e-9)
+            w_raw = np.where(hit_p & hit_o, d_pref + d_opp, np.inf)
+            corr = self._steady_wall(d_pref, hit_p, gap) & self._steady_wall(d_opp, hit_o, gap) & (w_raw >= LANE_CORRIDOR_MIN) & (w_raw < LANE_CORRIDOR_MAX) & ~bends
+            corr_p, d_pref_b = _bridge(corr, d_pref, hit_p, at, LANE_BRIDGE_M)
+            corr_o, d_opp_b = _bridge(corr, d_opp, hit_o, at, LANE_BRIDGE_M)
+            w_b = d_pref_b + d_opp_b
+            corr = _runs(corr_p & corr_o & (w_b >= LANE_CORRIDOR_MIN) & (w_b < LANE_CORRIDOR_MAX), at, LANE_CORR_MIN_RUN)
+            for ra, rb in _edges(corr):
+                if float(np.ptp(w_b[ra:rb])) > 1.2:
+                    corr[ra:rb] = False
+
+            want = np.zeros(len(pts), dtype=np.float64)
+            if corr.any():
+                mid = 0.5 * (d_pref_b - d_opp_b)
+                leg_lane = np.minimum(self._lane_offset, 0.25 * w_b * min(1.0, scale))
+                leg_shift = np.maximum(0.0, mid * min(1.0, scale) + leg_lane)
+                want = np.where(corr & ~bends, leg_shift, want)
+
+            wide_bend = False
+            if bends.any():
+                w_est = np.where(hit_p & hit_o, (d_pref + d_opp) / math.sqrt(2.0), 0.0)
+                bend_w = w_est.copy()
+                corr_cap = np.full(len(pts), np.inf, dtype=np.float64)
+                if corr.any():
+                    c_idx = np.flatnonzero(corr)
+                    c_at = at[c_idx]
+                    c_w = w_b[c_idx]
+                    for bi in np.flatnonzero(bends).tolist():
+                        near_c = np.abs(c_at - at[bi]) <= 2.5
+                        if near_c.any():
+                            cw = float(np.max(c_w[near_c]))
+                            bend_w[bi] = cw
+                            corr_cap[bi] = max(0.0, 0.5 * (float(d_pref[bi]) - float(d_opp[bi]))) + min(self._lane_offset, 0.25 * cw * min(1.0, scale))
+                wide_w = np.where(win_wide, np.clip((bend_w - 3.2) / 0.8, 0.0, 1.0), 0.0)
+                wide_bend = bool((wide_w > 0.0).any())
+                bend_lane = np.minimum(0.30 * bend_w, 2.0)
+                wide_target = np.minimum(
+                    np.minimum(
+                        np.minimum(np.maximum(self._lane_offset, (0.5 * (d_pref - d_opp) + bend_lane) * min(1.0, scale)), 5.0 * min(1.0, scale)),
+                        np.maximum(0.0, d_pref - np.maximum(body + 0.8, 0.22 * bend_w)),
+                    ),
+                    corr_cap,
+                )
+                bend_shift = self._lane_offset + wide_w * np.maximum(0.0, wide_target - self._lane_offset)
+                want = np.where(bends & (d_pref > body + 0.05), np.maximum(want, bend_shift), want)
+
+            if not corr.any() and not wide_bend:
+                bends_fallback.append(k)
+                continue
+            want[0] = want[-1] = 0.0
+            if not want.any():
+                continue
+            entry_slope = 0.8 if wide_bend else RAMP
+            want = _spread(want, at, 0.45 if wide_bend else RAMP)
+            max_start = np.maximum(0.0, d_pref - d_pref[0]) + entry_slope * at
+            max_end = np.maximum(0.0, d_pref - d_pref[-1]) + entry_slope * (at[-1] - at)
+            want = np.minimum(want, np.minimum(max_start, max_end))
+            want = np.minimum(want, np.maximum(0.0, d_pref - body))
+            want[0] = want[-1] = 0.0
+            if want.any():
+                verify_items.append((k, pts, dirs, want))
+        if verify_items:
+            for (k, _, _, _), moved in zip(verify_items, self._shift_verified_many(router, [(p, d, w) for _, p, d, w in verify_items], body), strict=True):
+                if moved is not None:
+                    out[k] = moved
+        if bends_fallback:
+            for k, shifted in zip(bends_fallback, self._lanes_bends(router, [polylines[k] for k in bends_fallback]), strict=True):
+                out[k] = shifted
+        return out
+
     def forget_agents(self) -> None:
         super().forget_agents()
         self._rounded.clear()
         self._round_side.clear()
         self._turn_queue_depth.clear()
+        self._route_slow.clear()
+        self._congestion_updated = False
 
     def _reroute(self, agents: list, goals: dict[int, Pose2D], high_level_commands: dict[int, HighLevelCommand]) -> None:
         """Routes of walkers blocked by a robot standing still (`_note_blockers`) go round it instead of into it.
@@ -1953,7 +2195,60 @@ class NavMeshPlanner(GlobalPlanner):
                 if found.get(agent_id) is None and (way := self._escape(agent_id, agent_pos, target, clearance)) is not None:
                     found[agent_id] = way
             plans.update(found)
+        for aid, wp in plans.items():
+            if wp is not None and len(wp) >= 2:
+                self._route_slow.pop(aid, None)
         return plans
+
+    def _congested(self, kept: set[int]) -> set[int]:
+        if not self._congestion_updated or not kept or self._slowdown is None or self._crowd is None:
+            return set()
+        check: list[tuple[int, list[Pose2D]]] = []
+        for aid in sorted(kept):
+            _, waypoints, _, idx = self._path_cache[aid]
+            if len(waypoints) < 3:
+                continue
+            rem = waypoints[min(idx, len(waypoints) - 2) :]
+            if len(rem) < 3:
+                continue
+            check.append((aid, rem))
+        if not check:
+            return set()
+        rem_paths = [rem for _, rem in check]
+        costs = self.path_costs(rem_paths, step=CONGESTION_SAMPLE_STEP)
+        lengths = [GlobalPlanner.path_cost(self, rem) for rem in rem_paths]
+        cand: list[tuple[int, float, float, Pose2D, Pose2D]] = []
+        for (aid, rem), cost, length in zip(check, costs, lengths, strict=True):
+            if length <= 1e-6:
+                continue
+            slow_now = cost / length
+            base = self._route_slow.get(aid)
+            if base is None:
+                self._route_slow[aid] = slow_now
+                continue
+            if slow_now >= base * (1.0 + CONGESTION_REPLAN_DELTA):
+                cand.append((aid, cost, slow_now, rem[0], rem[-1]))
+            else:
+                self._route_slow[aid] = min(base, slow_now)
+        if not cand or self._router is None:
+            return set()
+        alts = self.paths([(start, end) for _, _, _, start, end in cand])
+        valid: list[int] = []
+        alt_paths: list[list[Pose2D]] = []
+        for k, alt in enumerate(alts):
+            if alt is not None and len(alt) >= 2:
+                valid.append(k)
+                alt_paths.append(alt)
+        alt_costs = self.path_costs(alt_paths) if valid else []
+        alt_map = dict(zip(valid, alt_costs, strict=True))
+        replan: set[int] = set()
+        for k, (aid, old_cost, slow_now, _, _) in enumerate(cand):
+            new_cost = alt_map.get(k)
+            if new_cost is not None and new_cost < old_cost * 0.95:
+                replan.add(aid)
+            else:
+                self._route_slow[aid] = slow_now
+        return replan
 
     def _escape(self, agent_id: int, agent_pos: Pose2D, target: Pose2D, clearance: float) -> list[Pose2D] | None:
         """The way back for an agent the crowd pushed off the floor its route keeps, into a gap narrower than the
@@ -2041,7 +2336,11 @@ class NavMeshPlanner(GlobalPlanner):
                     routes[k] = route
         polylines: list[np.ndarray | None] = [None] * len(entries)
         found = [(int(i), self._rejoin(router, starts[i], goal, route[0]) if beyond[i] else route[0]) for i, route in zip(np.nonzero(~direct)[0], routes, strict=True) if route is not None]
-        for (i, _), polyline in zip(found, self._lanes_many(router, [polyline for _, polyline in found]), strict=True):
+        lane_in = [(i, polyline, not self._pricing and entries[i][0] in self._manners) for i, polyline in found if self._pricing or entries[i][0] not in self._manners or self._manners[entries[i][0]][0].active]
+        passage_only = [(i, polyline) for i, polyline in found if not self._pricing and entries[i][0] in self._manners and not self._manners[entries[i][0]][0].active]
+        for (i, _, _), polyline in zip(lane_in, self._lanes_many(router, [p for _, p, _ in lane_in], [b for _, _, b in lane_in]), strict=True):
+            polylines[i] = polyline
+        for i, polyline in passage_only:
             polylines[i] = polyline
         for i in np.nonzero(direct)[0]:
             polylines[i] = np.array([starts[i], goal])

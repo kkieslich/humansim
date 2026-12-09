@@ -173,12 +173,15 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         unchanged = {aid for aid, d in deviations.items() if d <= self._replan_distance and self._path_cache[aid][0] == (round(navigate[aid].x, 3), round(navigate[aid].y, 3))}
         self._note_blockers(agents, agent_positions)
         blind = self._blind(unchanged, agent_positions) | self._stalled(unchanged, agent_positions)
-        unchanged -= blind
-        straight = [aid for aid, target in navigate.items() if has_map and aid not in unchanged and (pos := agent_positions.get(aid)) is not None and (math.hypot(target.x - pos.x, target.y - pos.y) <= DIRECT_RANGE or (aid in deviations and self._path_cache[aid][3] >= len(self._path_cache[aid][1]) - 2))]
+        congested = self._congested(unchanged - blind)
+        unchanged -= blind | congested
+        straight = [
+            aid for aid, target in navigate.items() if has_map and aid not in unchanged and aid not in congested and (pos := agent_positions.get(aid)) is not None and (math.hypot(target.x - pos.x, target.y - pos.y) <= DIRECT_RANGE or (aid in deviations and self._path_cache[aid][3] >= len(self._path_cache[aid][1]) - 2))
+        ]
         if straight:
             straight = [aid for aid in straight if self._takes_straight_legs(aid)]
         direct = set(straight)
-        moved = [aid for aid, d in deviations.items() if d <= self._replan_distance and aid not in unchanged and aid not in direct and aid not in blind]
+        moved = [aid for aid, d in deviations.items() if d <= self._replan_distance and aid not in unchanged and aid not in direct and aid not in blind and aid not in congested]
         legs = straight + moved
         ends = dict(zip(legs, self.snap_terminals([navigate[aid] for aid in legs]), strict=True))
         starts = [agent_positions[aid] for aid in straight] + [waypoints[-2] if len(waypoints := self._path_cache[aid][1]) > 1 else agent_positions[aid] for aid in moved]
@@ -247,6 +250,11 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
     def _takes_straight_legs(self, agent_id: int) -> bool:
         """Whether the agent may walk the last stretch to its target on a straight line instead of a planned route."""
         return True
+
+    def _congested(self, kept: set[int]) -> set[int]:
+        """The agents among `kept` whose active route cost grew enough since planning to trigger replanning."""
+        del kept
+        return set()
 
     def _blind(self, kept: set[int], positions: dict[int, Pose2D]) -> set[int]:
         """The agents among `kept` (on their path, within the replan distance) that a wall hides their next waypoint

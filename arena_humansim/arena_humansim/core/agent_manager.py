@@ -1736,10 +1736,11 @@ class AgentManager(TimeNode):
         self._carrier.update(pool, self._interaction_manager.carries(), self._dt)
         self._carrier.exclude(pool)
 
-        if is_bt_tick or any(len(a.perception) > 1 for a in agents):
+        any_extra = any(len(a.perception) > 1 for a in agents)
+        any_fallback = any(not p.supports_pool for p in self._policies)
+        if any_extra or (is_bt_tick and (any_fallback or self._publish_markers >= 2)):
             indptr = pool.neighbor_indptr
             indices = pool.neighbor_indices
-            any_extra = any(len(a.perception) > 1 for a in agents)
             agent_states = {aid: agent.state for aid, agent in self._agents.items()} if any_extra else {}
             for i, agent in enumerate(agents):
                 belief = BeliefState(agent_id=agent.state.agent_id)
