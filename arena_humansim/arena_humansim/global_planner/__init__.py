@@ -358,9 +358,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             _, waypoints, _, idx = self._path_cache[aid]
             wp = next_waypoint(waypoints, self.advance_along_path(positions[aid], waypoints, idx, self._arrive(aid)))
             ends[k] = (wp.x, wp.y)
-        if self._wall_grid is None or self._wall_grid[0] is not self._wall_segments:
-            self._wall_grid = (self._wall_segments, WallGrid(self._wall_segments))
-        seen = (cast_rays(self._wall_grid[1], starts, ends - starts, 1.0) >= 1.0) | (np.hypot(*(ends - starts).T) < 1e-6)
+        seen = (cast_rays(self._rays(), starts, ends - starts, 1.0) >= 1.0) | (np.hypot(*(ends - starts).T) < 1e-6)
         return {aid for aid, ok in zip(ids, seen.tolist(), strict=True) if not ok}
 
     def _stalled(self, positions: dict[int, Pose2D], navigate: dict[int, Pose2D], commands: dict[int, HighLevelCommand]) -> set[int]:
@@ -510,9 +508,13 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
 
     def _sees(self, starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
         """Whether each straight leg is walkable as a whole path."""
+        return cast_rays(self._rays(), starts, ends - starts, 1.0) >= 1.0
+
+    def _rays(self) -> WallGrid:
+        """The grid sight lines are cast on, for the current walls."""
         if self._wall_grid is None or self._wall_grid[0] is not self._wall_segments:
             self._wall_grid = (self._wall_segments, WallGrid(self._wall_segments))
-        return cast_rays(self._wall_grid[1], starts, ends - starts, 1.0) >= 1.0
+        return self._wall_grid[1]
 
     def get_cached_goals(self) -> dict[int, Pose2D]:
         return dict(self._cached_results)
