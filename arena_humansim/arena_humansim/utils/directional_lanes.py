@@ -12,12 +12,14 @@ longer than it is wide, along both its lanes (a room, also one with a door in li
 there is no lane.
 
 A lane also needs a wall beside the walker: one of the two walls that bound the cross-section has to run on alongside it,
-ahead and behind, for the corridor's width to give the full lane, and the lane fades to none where both walls end
-(`_wall_runs`). Followed along its free face, a wall runs on round corners that turn towards the walker (the outer wall
-of a bend wraps round it) and past recesses and bumps shallower than the corridor is wide, and ends where it recedes from
-the walker's side by more than the corridor's width (the mouth of a junction, the inner corner of a bend) or stops. So through a bend the outer wall keeps the lane, at the through side of a T the straight wall does, and towards
-a junction's opening, where the walls on both sides end, the lane fades; inside a junction, beyond the walls' ends, there
-is none (the centre axis there runs on into the opposite arm, so the axis condition alone would keep the lane).
+ahead and behind (`_wall_runs`). Followed along its free face, a wall runs on round corners that turn towards the walker
+(the outer wall of a bend wraps round it) and past recesses and bumps shallower than the corridor is wide, and ends where
+it recedes from the walker's side by more than the corridor's width (the mouth of a junction, the inner corner of a
+bend) or stops. So through a bend the outer wall keeps the lane, at the through side of a T the straight wall does, and
+up to a junction's opening the lane holds in full; beyond it, where the walls on both sides have ended, there is none
+(the centre axis there runs on into the opposite arm, so the axis condition alone would keep the lane). Walkers keep
+their side to the mouth and cross the other stream inside the junction. A wall alongside for no more than the width
+makes no corridor, as the axis' run does not (a short pier between two openings, the side of a niche: `_alongside`).
 
 The router prices walking on the far side of the centre (`wrong_side`) and narrows each passage to the walker's own
 side where its route crosses it there, so lanes come from the route search itself: around a bend the outer turn keeps
@@ -178,9 +180,13 @@ def _wall_runs(P: np.ndarray, E: np.ndarray, widths: np.ndarray) -> np.ndarray:
     The walk keeps the face on its side: at a vertex it goes on along the wall that turns most towards the face, round
     the end of a wall that stops. It runs on until the wall has receded from the sub-edge's line by more than the width,
     away from the face (an opening on that side: the mouth of a junction, a room deeper than the corridor is wide) or back
-    against the walk (round a wall's end), and counts to where it began to recede: the length walked less the width,
-    exact for a wall that turns square away. Corners towards the face (the outer wall of a bend) and recesses or bumps
-    shallower than the width do not end it. Capped at the width."""
+    against the walk (round a wall's end), or for twice the width. The run is measured along the sub-edge's line, not
+    along the walk: how far the wall reaches on along the line, ahead of the sub-edge's end, while it lies on the line
+    or in front of it; once the walk stops on a receding wall, up to where it began to recede (the corner of a wall that
+    turns away, square or not, or where a rounded corner begins). Corners towards the face (the outer wall of a bend)
+    and recesses or bumps shallower than the width do not end it, but a wall that turns towards the face adds no length
+    along the line: round the back of a niche or a dead end shallower than the width the run does not grow. Capped at
+    the width."""
     n, m, nw = len(P), len(E), len(widths)
     start = np.zeros(n + 1, np.int64)
     for k in range(m):
@@ -219,7 +225,7 @@ def _wall_runs(P: np.ndarray, E: np.ndarray, widths: np.ndarray) -> np.ndarray:
     for k in range(m):
         length[k] = math.hypot(P[E[k, 1], 0] - P[E[k, 0], 0], P[E[k, 1], 1] - P[E[k, 0], 1])
     R = np.zeros((m, 2, 2, nw))
-    stop = np.empty(nw)
+    reach = np.empty(nw)
     done = np.empty(nw, np.bool_)
     for k in range(m):
         for way in range(2):
@@ -234,7 +240,7 @@ def _wall_runs(P: np.ndarray, E: np.ndarray, widths: np.ndarray) -> np.ndarray:
                 walked = smax = 0.0
                 o0 = s0 = 0.0  # the walk's current point relative to v0: o behind the line (away from the face), s along it
                 for li in range(nw):
-                    stop[li] = 2.0 * widths[li]
+                    reach[li] = 0.0  # the furthest along the line of the walk's points on or in front of it, before it stops
                     done[li] = False
                 left = nw
                 for _ in range(4 * m + 4):  # every width stops by twice its length walked
@@ -253,10 +259,20 @@ def _wall_runs(P: np.ndarray, E: np.ndarray, widths: np.ndarray) -> np.ndarray:
                             f = min(f, (T - o0) / (o1 - o0))
                         if smax - s1 > T:
                             f = min(f, (s0 - (smax - T)) / (s0 - s1))
-                        if f <= 1.0:
-                            stop[li] = walked + max(f, 0.0) * lam
-                        elif walked + lam < 2.0 * T:
-                            continue
+                        # the part of this sub-edge before the stop where the wall lies on the line (within `TOL`) or in
+                        # front of it; a sub-edge that leaves the line leaves it at its start
+                        lo, hi = 0.0, min(max(f, 0.0), 1.0)
+                        if o1 > TOL:
+                            hi = -1.0 if o0 > TOL else min(hi, max(-o0, 0.0) / (o1 - o0))
+                        elif o0 > TOL:
+                            lo = max(lo, o0 / (o0 - o1))
+                        if lo <= hi:
+                            reach[li] = max(reach[li], s0 + lo * (s1 - s0), s0 + hi * (s1 - s0))
+                        if f > 1.0:
+                            if walked + lam < 2.0 * T:
+                                continue
+                            # twice the width walked and not receded by it (a recess, a gentle curve): as far as it went
+                            reach[li] = max(reach[li], smax, s1)
                         done[li] = True
                         left -= 1
                     if left == 0:
@@ -266,28 +282,39 @@ def _wall_runs(P: np.ndarray, E: np.ndarray, widths: np.ndarray) -> np.ndarray:
                     o0, s0 = o1, s1
                     h = nh
                 for li in range(nw):
-                    R[k, way, face, li] = min(max(stop[li] - widths[li], 0.0), widths[li])
+                    R[k, way, face, li] = min(reach[li], widths[li])
     return R
 
 
 @njit("float64(float64, float64, int64, float64, float64, float64[:, :], float64[:, :], float64[:, :, :, ::1], float64[:])", cache=True)
 def _alongside(px: float, py: float, j: int, t: float, width: float, A: np.ndarray, B: np.ndarray, runs: np.ndarray, widths: np.ndarray) -> float:
-    """How far guide wall sub-edge `j`, met at parameter `t`, runs on alongside (px, py) in a corridor `width` wide, ahead
-    and behind: the lesser of its runs beyond the point met in either way, along the face (px, py) lies on
-    (`_wall_runs`, interpolated between its widths)."""
+    """The share of a full lane guide wall sub-edge `j`, met at parameter `t`, gives (px, py) in a corridor `width` wide.
+    The wall runs on from the point met ahead and behind, along the face (px, py) lies on (`_wall_runs`, interpolated
+    between its widths). Beyond its end (met at an end it does not run on from) it gives none; beside it, the share the
+    corridor's run gives (`LANE_ELONGATION`) for the wall's run in all, ahead and behind: none for a wall alongside for
+    no more than the width (a pier between two openings, the side of a niche), the full lane from `LANE_ELONGATION`
+    times the width. The same for every point beside it, so the lane holds in full to the wall's end. A point on the
+    sub-edge's line, beyond its end (in line with a junction's side walls, on its mouth), lies on neither face: the
+    lesser of the two."""
     if j < 0:
         return 0.0
     ax, ay = A[j, 0], A[j, 1]
     ex, ey = B[j, 0] - ax, B[j, 1] - ay
     ln = math.hypot(ex, ey)
-    face = 0 if ex * (py - ay) - ey * (px - ax) >= 0.0 else 1  # left of the sub-edge's way 0: its left face
+    cr = ex * (py - ay) - ey * (px - ax)  # > 0 left of the sub-edge's way 0: its left face (0)
     nw = len(widths)
     x = min(max(math.log(width / widths[0]) / math.log(widths[1] / widths[0]), 0.0), nw - 1.0)
     l0 = min(int(x), nw - 2)
     f = x - l0
-    ahead = (1.0 - f) * runs[j, 0, face, l0] + f * runs[j, 0, face, l0 + 1]
-    behind = (1.0 - f) * runs[j, 1, 1 - face, l0] + f * runs[j, 1, 1 - face, l0 + 1]
-    return min((1.0 - t) * ln + ahead, t * ln + behind)
+    share = 1.0
+    for face in range(2):
+        if (cr > TOL * ln and face == 1) or (cr < -TOL * ln and face == 0):
+            continue
+        ahead = (1.0 - f) * runs[j, 0, face, l0] + f * runs[j, 0, face, l0 + 1]
+        behind = (1.0 - f) * runs[j, 1, 1 - face, l0] + f * runs[j, 1, 1 - face, l0 + 1]
+        a, b = (1.0 - t) * ln + ahead, t * ln + behind
+        share = min(share, 0.0 if min(a, b) <= TOL else _smoothstep(((a + b) / width - 1.0) / (LANE_ELONGATION - 1.0)))
+    return share
 
 
 @njit(cache=True, parallel=True)
@@ -371,11 +398,11 @@ def _offsets_kernel(
                 lx, ly = px + (sg * width - half) * nx, py + (sg * width - half) * ny
                 run = min(run, _cast(lx, ly, ax, ay, far_, seg, rstart, ritems, gx, gy, gcell, gnx, gny)[0] + _cast(lx, ly, -ax, -ay, far_, seg, rstart, ritems, gx, gy, gcell, gnx, gny)[0])
             # and one of its two walls runs on alongside, ahead and behind: past the walls' ends (a junction's opening) a
-            # corridor has ended, whether or not its axis runs on into the opposite arm
+            # corridor has ended, whether or not its axis runs on into the opposite arm; up to there the lane holds
             beside = max(_alongside(px, py, j1, t1, width, A, B, runs, widths), _alongside(px, py, j2, t2, width, A, B, runs, widths))
             g[i, 0], g[i, 1] = nx * half, ny * half
             tt[i, 0], tt[i, 1] = ax, ay
-            w[i] = _smoothstep((width - LANE_CORRIDOR_MIN) / LANE_RAMP) * _smoothstep((run / width - 1.0) / (LANE_ELONGATION - 1.0)) * _smoothstep(beside / width)
+            w[i] = _smoothstep((width - LANE_CORRIDOR_MIN) / LANE_RAMP) * _smoothstep((run / width - 1.0) / (LANE_ELONGATION - 1.0)) * beside
 
 
 #: `_offsets_kernel` on the calling thread alone and without the GIL: for the router's search threads, which check their
