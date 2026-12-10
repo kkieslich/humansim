@@ -361,10 +361,10 @@ def test_no_path_turns_back_on_itself(congested: bool) -> None:
             continue
         done += 1
         path = router._astar(pts[1], snodes, gnodes, None)
-        assert path is not None and router._events(path, int(t[0]), int(t[1]))[0] is not None
+        assert path is not None and router._events(path, int(t[0]), int(t[1]), pts[0], pts[1])[0] is not None
         dist, pred = router._tree(pts[1], nodes[1], cost[1])
         first = nodes[0][np.argmin(cost[0] + dist[nodes[0]])]
-        assert router._events(router._walk(pred, first), int(t[0]), int(t[1]))[0] is not None
+        assert router._events(router._walk(pred, first), int(t[0]), int(t[1]), pts[0], pts[1])[0] is not None
 
 
 def test_a_congested_route_that_turned_back_at_many_places_is_found() -> None:

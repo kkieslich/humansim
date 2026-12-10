@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import functools
 import math
 import threading
@@ -45,8 +46,13 @@ LANE_LINE_STEP, LANE_LINE_MERGE = 0.1, 0.05
 LANE_SIGHT_SHARE = 0.25
 #: Points sampled along a sight line to check its lane, at most this far apart [m]
 LANE_SIGHT_STEP = 1.0
+#: Points sampled along a funnelled route's legs to check them against the lanes, at most this far apart [m]
+#: (`Router._lane_repair`): the spacing of the crossing points the search prices
+LANE_LEG_STEP = PORTAL_STEP
 
 Route = tuple[np.ndarray, np.ndarray]
+#: The per-event lists of a channel's funnel events (`Router._events`)
+_EVENT_KEYS = ("sides", "ids", "xs", "ys", "forced", "virt", "lane", "portal")
 #: A planning step that hands out searches to run (`Router.plan_batch_steps`): it yields the searches it needs, is sent
 #: their results in that order (each search's own type), and returns its own result, `R`
 type Steps[R] = Generator[list[Callable[[], object]], list[Any], R]
@@ -810,16 +816,20 @@ class Router:
         side = -1 if _cross(p1 - p0, P[vid] - q) > 0 else 1
         return dict(q=q, vid=vid, side=side)
 
-    def _events(self, path: list[int] | np.ndarray, ts: int, tg: int) -> tuple[dict | None, int | None]:
-        """The channel of a crossing-point path as funnel events, its passages narrowed to the path's lanes (`_narrow`).
-        On a channel that turns back on itself returns (None, portal index to ban)."""
+    def _events(self, path: list[int] | np.ndarray, ts: int, tg: int, s: np.ndarray, g: np.ndarray) -> tuple[dict | None, int | None]:
+        """The channel of a crossing-point path from `s` to `g` as funnel events, its passages narrowed to the path's
+        lanes (`_narrow`) and its taut path kept in them between the passages (`_lane_repair`). On a channel that turns
+        back on itself returns (None, portal index to ban)."""
         mesh = self.mesh
         nodes = np.asarray(path, dtype=np.int64) >> 1  # the crossing points of the graph's nodes
         ch = self._s_edge[nodes] if len(nodes) else nodes
         if not len(ch):
             if ts != tg:
                 return None, 0
-            return dict(sides=[], ids=[], xs=[], ys=[], forced=[], virt=[], portal=[], L=ch, R=ch, tris=np.array([ts]), ch=ch), None
+            ev = dict(sides=[], ids=[], xs=[], ys=[], forced=[], virt=[], lane=[], portal=[], L=ch, R=ch, tris=np.array([ts]), ch=ch)
+            if self._lanes is not None:
+                self._lane_repair(s, g, ev, nodes)
+            return ev, None
         t0, t1 = mesh.e_t0[ch], mesh.e_t1[ch]
         leave = np.empty(len(ch), np.int64)
         leave[0] = ts
@@ -843,6 +853,7 @@ class Router:
             ys=xy[:, 1].tolist(),
             forced=[False] * (2 * k),
             virt=[False] * (2 * k),
+            lane=[False] * (2 * k),
             portal=np.repeat(np.arange(1, k + 1), 2).tolist(),
             L=Lv,
             R=Rv,
@@ -851,6 +862,7 @@ class Router:
         )
         if self._lanes is not None:
             self._narrow(ev, nodes)
+            self._lane_repair(s, g, ev, nodes)
         return ev, None
 
     def _narrow(self, ev: dict, nodes: np.ndarray) -> None:
@@ -895,6 +907,112 @@ class Router:
                 ids[e] = -2 - nd
                 virt[e] = True
 
+    def _lane_repair(self, s: np.ndarray, g: np.ndarray, ev: dict, nodes: np.ndarray) -> None:
+        """Keep the channel's taut path in its lanes between the passages too, as `_narrow` keeps it there at them. In a
+        passage-free stretch (an empty corridor arm, meshed with a few large triangles) the funnel draws a straight leg
+        from one passage to the next, which can cut deep across the far half of the corridor. So the legs of the taut
+        path are checked against the lanes, as its clearance against the walls (`_violation`), and repaired, as there by
+        inserting events (`_insert`): at points every `LANE_LEG_STEP` along them, a leg is across where it keeps more of
+        the body on the far side of the centre than the search's route did there, by more than a sight line may keep
+        across at all (`LANE_SIGHT_SHARE`, `lane_sight`), weighed as `LaneField.wrong_side` weighs it (the lane's
+        weight, the share of the leg along the corridor). The route's share there is the one at its terminals and
+        crossing points, interpolated along its straight steps between them, as the search priced each step (its length
+        times the mean of its ends' shares, `_step_costs`, `_terminals`); a point where the lane weighed less than here
+        counts in proportion (at a junction's mouth, where it weighs nothing, the search kept no lane). Each such point,
+        moved across the corridor to where its body keeps no more than that route's share across, becomes a point
+        corner on the walker's own side (`lane`, `virt`: no disc), and the channel is funnelled again, at most
+        `MAX_INSERT` times; the funnel keeps the corners that bind. Lanes yield to the walls: a corner outside the
+        channel, or one the body cannot slide across to from its leg keeping the radius (beyond a pillar), is left out,
+        and a channel its corners take past what the walls leave is walked with its narrowed passages alone
+        (`_string_pull`). Where the lanes have no weight (junction interiors, rooms) no leg is across."""
+        lanes, mesh, r = self._lanes, self.mesh, self.r
+        assert lanes is not None and self._lane_g is not None and self._lane_t is not None and self._lane_w is not None
+        k = len(ev["ch"])
+        side = int(lanes.side)
+        # the search's route (its terminals and crossing points) and the lanes there
+        ref = np.vstack([s[None], self._xy[nodes], g[None]])
+        rd = np.diff(ref, axis=0)
+        rl = np.hypot(rd[:, 0], rd[:, 1])
+        rg, rt, rw = np.empty((k + 2, 2)), np.empty((k + 2, 2)), np.empty(k + 2)
+        rg[1:-1], rt[1:-1], rw[1:-1] = self._lane_g[nodes], self._lane_t[nodes], self._lane_w[nodes]
+        rg[[0, -1]], rt[[0, -1]], rw[[0, -1]] = lanes.offsets(ref[[0, -1]], serial=True)
+
+        def across(off: np.ndarray, axis: np.ndarray, way: np.ndarray) -> np.ndarray:
+            # the share of the body across the centre walking along `way` (`LaneField.wrong_side` before its weight)
+            ax = np.where((way * axis).sum(1) < 0.0, -1.0, 1.0)[:, None] * axis
+            return np.clip(0.5 - side * _cross(ax, off) / (2.0 * r), 0.0, 1.0)
+
+        slot: np.ndarray | None = None
+        # the channel's own events, and the corners as (place in the channel, along the search's step there, x, y)
+        base = {key: list(ev[key]) for key in _EVENT_KEYS}
+        ev["narrowed"] = base
+        corners: list[tuple[int, float, float, float]] = []
+        for _ in range(MAX_INSERT):
+            # the pull the route takes first (`_string_pull`)
+            poly = self._comfort_pull(s, g, ev) if self._rho is not None else None
+            if poly is None:
+                poly = self._pull(s, g, ev)
+            a, d = poly[:-1], np.diff(poly, axis=0)
+            ln = np.hypot(d[:, 0], d[:, 1])
+            n = np.maximum(np.ceil(ln / LANE_LEG_STEP).astype(np.int64), 1)
+            seg = np.repeat(np.arange(len(a)), n)
+            f = (_expand(np.zeros(len(a), np.int64), n) + 0.5) / n[seg]
+            pts = a[seg] + f[:, None] * d[seg]
+            unit = (d / np.maximum(ln, TOL)[:, None])[seg]
+            G, T, W = lanes.offsets(pts, serial=True)
+            wrong = lanes.wrong_side(G, T, W, unit, r)
+            c = np.flatnonzero(wrong > LANE_SIGHT_SHARE)
+            if not len(c):
+                return
+            if slot is None:
+                # per mesh triangle its place in the channel: after passage j (0: the start's), -1 off it
+                slot = np.full(len(mesh.V), -1, np.int64)
+                slot[ev["tris"]] = np.arange(k + 1)
+            tri = mesh.tri.find_simplex(pts[c])
+            j = np.where(tri >= 0, slot[np.maximum(tri, 0)], -1)
+            c, j = c[j >= 0], j[j >= 0]
+            p, way, w = pts[c], unit[c], W[c]
+            # the share the search's route kept across at the ends of its step there, where its lane weighed as much as
+            # here (a weightless crossing point, at a junction's mouth, kept none), interpolated along the step
+            ends = [across(rg[jj], rt[jj], way) * np.minimum(rw[jj] / w, 1.0) for jj in (j, j + 1)]
+            u = np.clip(((p - ref[j]) * rd[j]).sum(1) / np.maximum(rl[j] ** 2, TOL**2), 0.0, 1.0)
+            share = ends[0] + u * (ends[1] - ends[0])
+            bad = w * np.abs((way * T[c]).sum(1)) * (across(G[c], T[c], way) - share) > LANE_SIGHT_SHARE
+            c, p, share = c[bad], p[bad], share[bad]
+            if not len(c):
+                return
+            # across the corridor (left of the way along it) to the lateral offset at which the body keeps `share` across
+            ax = np.where((unit[c] * T[c]).sum(1) < 0.0, -1.0, 1.0)[:, None] * T[c]
+            nrm = np.column_stack([-ax[:, 1], ax[:, 0]])
+            lat = (nrm * G[c]).sum(1)
+            want = side * r * (1.0 - 2.0 * share)
+            q = p + (want - lat)[:, None] * nrm
+            tq = mesh.tri.find_simplex(q)
+            jq = np.where(tq >= 0, slot[np.maximum(tq, 0)], -1)
+            # a corner the leg already passes on the walker's own side (an axis turned across the leg) binds nothing; one
+            # the body cannot slide across to from the leg keeping the radius (beyond a pillar) belongs to another channel
+            ok = (jq >= 0) & (side * _cross(unit[c], q - p) > 0.0)
+            if ok.any():
+                m = int(ok.sum())
+                ok[ok] = self._seg_clear(p[ok], q[ok], np.arange(m), m, r)[0] >= r - VERIFY_EPS
+            if not ok.any():
+                return
+            q, jq = q[ok], jq[ok]
+            along = ((q - ref[jq]) * rd[jq]).sum(1) / np.maximum(rl[jq] ** 2, TOL**2)
+            corners += zip(jq.tolist(), along.tolist(), q[:, 0].tolist(), q[:, 1].tolist(), strict=True)
+            corners.sort()
+            # the corners in channel order: those of a triangle after its entry passage's ends, along the search's step
+            cut = [bisect.bisect_right(base["portal"], jj) for jj, _, _, _ in corners]
+            code = -2 - len(self._xy)
+            add = dict(sides=[side] * len(corners), ids=[code - i for i in range(len(corners))], xs=[x for _, _, x, _ in corners], ys=[y for _, _, _, y in corners], forced=[False] * len(corners), virt=[True] * len(corners), lane=[True] * len(corners), portal=[jj for jj, _, _, _ in corners])
+            for key, val in base.items():
+                out, prev = [], 0
+                for at, new in zip(cut, add[key], strict=True):
+                    out += val[prev:at]
+                    out.append(new)
+                    prev = at
+                ev[key] = out + val[prev:]
+
     def _locate(self, ev: dict, q: np.ndarray) -> int:
         """Index of the channel triangle holding q, else the one after the nearest portal."""
         tq = int(self.mesh.tri.find_simplex(q))
@@ -912,7 +1030,7 @@ class Router:
             return False
         side = viol["side"]
         real = ev["L"] if side == -1 else ev["R"]
-        moved = [e for e, (pj, sd, v) in enumerate(zip(ev["portal"], ev["sides"], ev["virt"], strict=True)) if v and sd == side and real[pj - 1] == vid]
+        moved = [e for e, (pj, sd, v, ln) in enumerate(zip(ev["portal"], ev["sides"], ev["virt"], ev["lane"], strict=True)) if v and not ln and sd == side and real[pj - 1] == vid]
         if moved:
             for e in moved:
                 ev["xs"][e], ev["ys"][e], ev["ids"][e], ev["virt"][e] = float(P[vid][0]), float(P[vid][1]), int(vid), False
@@ -953,10 +1071,23 @@ class Router:
         ev["portal"].insert(pos, best)
         ev["forced"].insert(pos, False)
         ev["virt"].insert(pos, False)
+        ev["lane"].insert(pos, False)
         return True
 
+    @staticmethod
+    def _memo[T](ev: dict, kind: str, make: Callable[[], T]) -> T:
+        """The last pull of `ev`'s events of this kind while they are unchanged (`_lane_repair` checks the pull that
+        `_string_pull` then takes), else `make()`, kept."""
+        key = (kind, tuple(ev["ids"]), tuple(ev["xs"]), tuple(ev["forced"]))
+        hit = ev.get("memo")
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        poly = make()
+        ev["memo"] = (key, poly)
+        return poly
+
     def _pull(self, s: np.ndarray, g: np.ndarray, ev: dict) -> np.ndarray:
-        return polyline(funnel(s, g, ev["sides"], ev["ids"], ev["xs"], ev["ys"], ev["forced"], [0.0 if v else self.r for v in ev["virt"]]))
+        return self._memo(ev, "pull", lambda: polyline(funnel(s, g, ev["sides"], ev["ids"], ev["xs"], ev["ys"], ev["forced"], [0.0 if v else self.r for v in ev["virt"]])))
 
     def _radii(self, s: np.ndarray, g: np.ndarray, ev: dict) -> np.ndarray:
         """Comfort radius per event: the two ends of a portal share its length, terminals stay outside, no disc swallows its chain neighbour; a passage end moved by a lane (`virt`) keeps none."""
@@ -972,15 +1103,18 @@ class Router:
         run = np.zeros_like(rho)
         np.cumsum(SLOPE * np.hypot(np.diff(x, axis=1), np.diff(y, axis=1)), axis=1, out=run[:, 1:])
         rho = np.minimum(run + np.minimum.accumulate(rho - run, axis=1), np.minimum.accumulate((rho + run)[:, ::-1], axis=1)[:, ::-1] - run)
-        out = rho.T.ravel()
+        lane = np.asarray(ev["lane"], dtype=bool)
+        out = np.zeros(len(lane))
+        out[~lane] = rho.T.ravel()
         out[np.asarray(ev["virt"], dtype=bool)] = 0.0
         return out
 
     def _comfort_pull(self, s: np.ndarray, g: np.ndarray, ev: dict) -> np.ndarray | None:
-        """Pull with per-corner comfort radii, unverified. None when the funnel degenerates or ev carries inserted events."""
-        if len(ev["ids"]) != 2 * len(ev["ch"]):
+        """Pull with per-corner comfort radii, unverified. None when the funnel degenerates or ev carries inserted wall
+        vertices (`_insert`; a lane's corners, `_lane_repair`, keep none)."""
+        if len(ev["ids"]) - sum(ev["lane"]) != 2 * len(ev["ch"]):
             return None
-        return polyline(funnel(s, g, ev["sides"], ev["ids"], ev["xs"], ev["ys"], ev["forced"], self._radii(s, g, ev).tolist(), nearest_first=True), strict=True)
+        return self._memo(ev, "comfort", lambda: polyline(funnel(s, g, ev["sides"], ev["ids"], ev["xs"], ev["ys"], ev["forced"], self._radii(s, g, ev).tolist(), nearest_first=True), strict=True))
 
     def _string_pull(self, s: np.ndarray, g: np.ndarray, ev: dict, first: np.ndarray | None = None) -> tuple[np.ndarray | None, int | None]:
         """Funnel, verify, repair by vertex insertion. Returns (path, None) or (None, channel triangle index to ban)."""
@@ -997,6 +1131,10 @@ class Router:
             if not self._insert(ev, viol):
                 break
         assert viol is not None
+        if any(ev["lane"]):
+            # the lane's corners between the passages took the route past what the walls leave: walk the narrowed
+            # passages alone (lanes yield to clearance)
+            return self._string_pull(s, g, dict(ev, **{key: list(val) for key, val in ev["narrowed"].items()}), first=None)
         if any(ev["virt"]):
             # the lanes narrowed the channel past what its walls leave: walk it whole (lanes yield to clearance)
             return self._string_pull(s, g, self._unnarrowed(ev), first=None)
@@ -1006,7 +1144,7 @@ class Router:
         """The plain events of `ev`'s channel: every passage end on its wall vertex, nothing inserted."""
         P, k = self.mesh.P, len(ev["ch"])
         real = np.column_stack([ev["L"], ev["R"]]).ravel()
-        return dict(ev, sides=[-1, 1] * k, ids=real.tolist(), xs=P[real, 0].tolist(), ys=P[real, 1].tolist(), forced=[False] * (2 * k), virt=[False] * (2 * k), portal=np.repeat(np.arange(1, k + 1), 2).tolist())
+        return dict(ev, sides=[-1, 1] * k, ids=real.tolist(), xs=P[real, 0].tolist(), ys=P[real, 1].tolist(), forced=[False] * (2 * k), virt=[False] * (2 * k), lane=[False] * (2 * k), portal=np.repeat(np.arange(1, k + 1), 2).tolist())
 
     def _terminals(self, pts: np.ndarray, goal: np.ndarray | bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Validity, triangle and the crossing points of its passable edges (n, K) with their costs for query points,
@@ -1079,7 +1217,7 @@ class Router:
                 path = self._astar(g, snodes, gnodes, banned, avoid=avoid)
             if path is None:
                 return None
-            ev, hint = self._events(path, ts, tg)
+            ev, hint = self._events(path, ts, tg, s, g)
             if ev is not None:
                 poly, hint = self._string_pull(s, g, ev)
                 if poly is not None:
@@ -1312,7 +1450,7 @@ class Router:
                 out[k] = (np.array([s, g]), none)
                 continue
             if t[0] == t[1]:
-                ev, _ = self._events([], int(t[0]), int(t[1]))
+                ev, _ = self._events([], int(t[0]), int(t[1]), s, g)
                 assert ev is not None
                 poly, _ = self._string_pull(s, g, ev)
                 if poly is not None:
@@ -1418,7 +1556,7 @@ class Router:
             if ts[i] == gt[0]:
                 again[i] = False
                 continue
-            ev, _ = self._events(self._walk(pred, first[i]), int(ts[i]), int(gt[0]))
+            ev, _ = self._events(self._walk(pred, first[i]), int(ts[i]), int(gt[0]), starts[i], g)
             if ev is None:
                 again[i] = True
                 continue
