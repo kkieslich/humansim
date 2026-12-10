@@ -40,10 +40,27 @@ def _reach(a: Corner | Link, b: Corner | Link) -> float:
     return math.sqrt(max((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 - k * k, 0.0))
 
 
+def _in_way(p: Corner | Link, a: Link, v: Corner) -> bool:
+    """True when the disc of corner v, kept on its own side, reaches across the leg from p to corner a short of a's disc:
+    the taut path wraps v before a. The tangent from p to v turning past the one to a only says that v closes the funnel;
+    with discs it does so also where v comes first: a's disc turns the leg to it towards v's side by the sum of the two
+    radii (an internal tangent), so a corner of a fan of close vertices on v's side (a pillar's polygon on one side of a
+    passage, the far wall's corner on the other) closes the funnel while it lies between p and a. Not where the two discs
+    overlap: no leg runs between them, as none runs between a point and a disc it lies in."""
+    u = a[4]
+    nx, ny = -u[1], u[0]  # left of the leg
+    tx, ty = p[0] + p[2] * p[3] * nx, p[1] + p[2] * p[3] * ny  # where it leaves p's disc
+    if math.hypot(v[0] - a[0], v[1] - a[1]) <= v[3] + a[3]:
+        return False
+    along = (v[0] - tx) * u[0] + (v[1] - ty) * u[1]
+    return 0.0 <= along <= _reach(p, a) and -v[2] * ((v[0] - tx) * nx + (v[1] - ty) * ny) < v[3]
+
+
 def funnel(s: np.ndarray, g: np.ndarray, sides: list[int], ids: list[int], xs: list[float], ys: list[float], forced: list[bool], rho: list[float], nearest_first: bool = False) -> list[Corner | Link]:
     """Corner sequence of the taut path through a channel given as left/right vertex events, event e kept at distance rho[e].
 
-    A forced event must become a corner: the funnel collapses onto it and restarts from there.
+    A forced event must become a corner: the funnel collapses onto it and restarts from there, as does one that closes
+    the funnel over the opposite chain's first corner while its disc lies across the leg to that corner (`_in_way`).
     With nearest_first an event that closes the funnel is forced when its disc is touched before the opposite one.
     """
     apex = (s[0], s[1], 0.0, 0.0)
@@ -86,6 +103,9 @@ def funnel(s: np.ndarray, g: np.ndarray, sides: list[int], ids: list[int], xs: l
                 u2 = _tangent(apex, v)
                 u1 = a[4]
                 if (u1[0] * u2[1] - u1[1] * u2[0]) * sg >= 0 or (goal and _beyond(a, apex, u2, v)):
+                    break
+                if not goal and _in_way(apex, a, v):
+                    pin = True
                     break
                 if nearest_first and not goal and _reach(apex, v) < _reach(apex, a):
                     pin = True
