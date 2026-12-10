@@ -12,7 +12,7 @@ import pytest
 
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import KINEMATICS, SampledLocomotion
-from arena_humansim.global_planner import LANE_OFFSET_M
+from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import SIDE_GAP, NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
@@ -24,7 +24,7 @@ def _planner(width: float, lane_side: str = "left") -> NavMeshPlanner:
     w = width / 2.0
     outline = [(-10.0, -5.0), (10.0, -5.0), (10.0, 5.0), (-10.0, 5.0)]
     walls = [*zip(outline, outline[1:] + outline[:1], strict=True), ((0.0, -5.0), (0.0, -w)), ((0.0, w), (0.0, 5.0))]
-    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side=lane_side, lane_offset=LANE_OFFSET_M)
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side=lane_side, lane_weight=LANE_WEIGHT)
     planner.set_walls(walls)
     planner.set_timing(0.05, 8.0)
     return planner
@@ -55,5 +55,9 @@ def test_a_wheelchair_user_keeps_to_its_lane_side_through_a_door_it_and_an_adult
 
 
 @pytest.mark.parametrize(("width", "rigid", "lane_side"), [(1.2, True, "left"), (2.2, True, "left"), (1.5, False, "left"), (1.5, True, "none")])
-def test_other_doors_walkers_and_crowds_keep_their_route(width: float, rigid: bool, lane_side: str, agent_factory: Callable[..., BaseAgent]) -> None:
-    assert abs(_y_at_door(_planner(width, lane_side), _agent(agent_factory, rigid))) < 0.05
+def test_other_doors_walkers_and_crowds_keep_their_route(width: float, rigid: bool, lane_side: str, agent_factory: Callable[..., BaseAgent], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Narrower and wider doors, walkers that can step aside and a crowd without a lane side: the door side move
+    (`_keep_side`) leaves the route as the router made it (which keeps the halls' lanes, if any)."""
+    moved = _y_at_door(_planner(width, lane_side), _agent(agent_factory, rigid))
+    monkeypatch.setattr(NavMeshPlanner, "_keep_side", lambda self, agent_id, router, polyline: polyline)
+    assert abs(moved - _y_at_door(_planner(width, lane_side), _agent(agent_factory, rigid))) < 0.05

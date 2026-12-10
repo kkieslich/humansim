@@ -160,20 +160,182 @@ def test_components_snap_a_point_in_the_band_and_drop_one_off_the_mesh() -> None
 
 
 def test_a_congestion_update_weighs_the_arcs_as_a_full_rebuild_does() -> None:
-    """Only the arcs whose weight changed are written on an update; the A* rows and the tree weights are those a router
-    built from scratch with the same congestion has, update after update, back to plain lengths too."""
+    """The step weights after an update, of the forward and the transposed graph, are those a router built from scratch
+    with the same congestion has, update after update, back to plain lengths too."""
     router = _router(two_rooms(2.0))
     rng = np.random.default_rng(2)
     E = len(router.mesh.ea)
     for slow in (np.maximum(1.0, rng.normal(1.5, 0.6, E)), np.where(rng.random(E) < 0.1, 3.0, 1.0), None, np.ones(E)):
         router.set_congestion(slow)
         fresh = _router(two_rooms(2.0))
-        fresh._slow = None if slow is None else np.maximum(np.asarray(slow, dtype=np.float64), 1.0)
-        fresh._topology = None
-        fresh._graph()
-        assert router._cst == fresh._cst
-        assert router._data.tobytes() == fresh._data.tobytes()
+        fresh.set_congestion(slow)
+        sl = None if slow is None else np.maximum(np.asarray(slow, dtype=np.float64), 1.0)
+        src, dst, base, t_order = fresh._topology
+        cst = base if sl is None else base * 0.5 * (sl[fresh._s_edge[src]] + sl[fresh._s_edge[dst]])
+        assert router._weights().tobytes() == cst.tobytes() == fresh._weights().tobytes()
+        assert router._weights(transposed=True).tobytes() == cst[t_order].tobytes()
         start, goal = np.array([2.0, 1.0]), np.array([10.0, 5.0])
         a, b = router.plan(start, goal), fresh.plan(start, goal)
         assert (a is None) == (b is None)
         assert a is None or b is None or a[0].tobytes() == b[0].tobytes()
+
+
+def _python_astar(router: Router, g: np.ndarray, snodes: dict[int, float], gnodes: dict[int, float], banned: set[tuple[int, int]] | None, cap: int = 0, avoid: dict[int, float] | None = None) -> list[int] | None:
+    """The search `Router._astar` ran in Python before `_astar_csr`: a heap of (f, g, node) tuples, the goal as -1."""
+    import heapq
+    import math
+
+    w_all, ptr, idx, pe = router._weights(), router._indptr, router._indices, router._s_edge.tolist()
+    mx, my = router._xy[:, 0].tolist(), router._xy[:, 1].tolist()
+    gx, gy = float(g[0]), float(g[1])
+    best: dict[int, float] = {}
+    parent: dict[int, int | None] = {}
+    closed: set[int] = set()
+    heap: list[tuple[float, float, int]] = []
+    for n, c in snodes.items():
+        best[n] = c
+        parent[n] = None
+        heapq.heappush(heap, (c + math.hypot(mx[n] - gx, my[n] - gy), c, n))
+    while heap:
+        _, gc, n = heapq.heappop(heap)
+        if n == -1:
+            out = []
+            m = parent[-1]
+            while m is not None:
+                out.append(m)
+                m = parent[m]
+            return out[::-1]
+        if n in closed:
+            continue
+        closed.add(n)
+        if cap and len(closed) > cap:
+            return None
+        if n in gnodes:
+            c2 = gc + gnodes[n]
+            if c2 < best.get(-1, math.inf):
+                best[-1] = c2
+                parent[-1] = n
+                heapq.heappush(heap, (c2, c2, -1))
+        pn = pe[n]
+        for j in range(int(ptr[n]), int(ptr[n + 1])):
+            m, w = int(idx[j]), float(w_all[j])
+            if banned and (pn, pe[m]) in banned:
+                continue
+            if avoid:
+                w *= 0.5 * (avoid.get(pn, 1.0) + avoid.get(pe[m], 1.0))
+            c2 = gc + w
+            if c2 < best.get(m, math.inf):
+                best[m] = c2
+                parent[m] = n
+                heapq.heappush(heap, (c2 + math.hypot(mx[m] - gx, my[m] - gy), c2, m))
+    return None
+
+
+def _pillar_hall() -> Segments:
+    """A 12 x 6 m hall with a row of round pillars down its middle: dense fans, many equal-length steps."""
+    walls: Segments = [((0.0, 0.0), (12.0, 0.0)), ((12.0, 0.0), (12.0, 6.0)), ((12.0, 6.0), (0.0, 6.0)), ((0.0, 6.0), (0.0, 0.0))]
+    for cx in (3.0, 6.0, 9.0):
+        ang = np.linspace(0.0, 2 * np.pi, 17)
+        pts = np.column_stack([cx + 0.35 * np.cos(ang), 3.0 + 0.35 * np.sin(ang)])
+        walls += [((float(a[0]), float(a[1])), (float(b[0]), float(b[1]))) for a, b in zip(pts[:-1], pts[1:], strict=True)]
+    return walls
+
+
+@pytest.mark.parametrize("congested", [False, True])
+def test_the_search_pops_as_the_python_heap_did(congested: bool) -> None:
+    """`_astar_csr` finds the path the Python heap search found, to the node, with bans, prices and a cap."""
+    router = _router(_pillar_hall())
+    rng = np.random.default_rng(7)
+    E = len(router.mesh.ea)
+    if congested:
+        router.set_congestion(np.where(rng.random(E) < 0.3, 1.0 + 3.0 * rng.random(E), 1.0))
+    done = 0
+    while done < 40:
+        pts = rng.uniform([0.5, 0.5], [11.5, 5.5], (2, 2))
+        ok, _, nodes, cost = router._terminals(pts, np.array([False, True]))
+        snodes = {int(n): float(c) for n, c in zip(nodes[0], cost[0], strict=True) if np.isfinite(c)}
+        gnodes = {int(n): float(c) for n, c in zip(nodes[1], cost[1], strict=True) if np.isfinite(c)}
+        if not ok.all() or not snodes or not gnodes:
+            continue
+        done += 1
+        g = pts[1]
+        plain = _python_astar(router, g, snodes, gnodes, None)
+        assert router._astar(g, snodes, gnodes, None) == plain
+        assert router._astar(g, snodes, gnodes, None, cap=50) == _python_astar(router, g, snodes, gnodes, None, cap=50)
+        avoid = {int(e): float(f) for e, f in zip(rng.integers(0, E, 15), rng.uniform(2.0, 6.0, 15), strict=True)}
+        assert router._astar(g, snodes, gnodes, None, avoid=avoid) == _python_astar(router, g, snodes, gnodes, None, avoid=avoid)
+        if plain and len(plain) > 2:
+            a, b = int(router._s_edge[plain[len(plain) // 2 - 1]]), int(router._s_edge[plain[len(plain) // 2]])
+            banned = {(a, b), (b, a)}
+            assert router._astar(g, snodes, gnodes, banned) == _python_astar(router, g, snodes, gnodes, banned)
+
+
+@pytest.mark.parametrize("congested", [False, True])
+def test_the_tree_is_scipys_dijkstra_to_the_bit(congested: bool) -> None:
+    """`_tree_csr` returns the distances and predecessors scipy's Dijkstra gives on the graph with a virtual goal node."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    router = _router(_pillar_hall())
+    rng = np.random.default_rng(3)
+    E = len(router.mesh.ea)
+    if congested:
+        router.set_congestion(np.where(rng.random(E) < 0.3, 1.0 + 3.0 * rng.random(E), 1.0))
+    N = len(router._s_edge)
+    for g in rng.uniform([0.5, 0.5], [11.5, 5.5], (12, 2)):
+        ok, _, nodes, cost = router._terminals(g[None], True)
+        if not ok[0]:
+            continue
+        gm = (nodes[0] >= 0) & np.isfinite(cost[0])
+        indptr = np.append(router._t_indptr, router._t_indptr[-1] + gm.sum())
+        graph = csr_matrix((np.append(router._weights(transposed=True), cost[0][gm]), np.append(router._t_indices, nodes[0][gm]), indptr), shape=(N + 1, N + 1))
+        dist, pred = dijkstra(graph, directed=True, indices=N, return_predecessors=True)
+        mine = router._tree(g, nodes[0], cost[0])
+        assert mine[0].tobytes() == dist.tobytes()
+        assert mine[1].tobytes() == pred.tobytes()
+
+
+def test_trees_built_ahead_after_an_update_are_the_trees_built_in_place() -> None:
+    """A goal asked for often keeps its tree built in the background after a congestion update (`_prefetch`); the tree
+    `_tree` then takes is the one it would build, and the cached trees `plan` looks at are the same as without."""
+    router = _router(_pillar_hall())
+    rng = np.random.default_rng(5)
+    E = len(router.mesh.ea)
+    goal, starts = np.array([11.0, 1.0]), rng.uniform([0.5, 0.5], [6.0, 5.5], (8, 2))
+    router.plan_many(starts, goal)
+    router.plan_many(starts, goal)
+    for _ in range(3):
+        slow = np.where(rng.random(E) < 0.3, 1.0 + 3.0 * rng.random(E), 1.0)
+        router.set_congestion(slow)
+        assert router._ahead is not None and (11.0, 1.0) in router._ahead[1]
+        assert not router._trees
+        fresh = _router(_pillar_hall())
+        fresh.set_congestion(slow)
+        ok, _, nodes, cost = fresh._terminals(goal[None], True)
+        ahead = router._tree(goal, nodes[0], cost[0])
+        built = fresh._tree(goal, nodes[0], cost[0])
+        assert ahead[0].tobytes() == built[0].tobytes() and ahead[1].tobytes() == built[1].tobytes()
+        assert list(router._trees) == list(fresh._trees)
+        for a, b in zip(router.plan_many(starts, goal), fresh.plan_many(starts, goal), strict=True):
+            assert (a is None) == (b is None)
+            assert a is None or b is None or a[0].tobytes() == b[0].tobytes()
+
+
+def test_a_batch_plans_as_one_plan_after_another() -> None:
+    """`plan_batch` (its searches side by side) gives each request the route `plan` gives it alone."""
+    router = _router(_pillar_hall())
+    rng = np.random.default_rng(11)
+    E = len(router.mesh.ea)
+    router.set_congestion(np.where(rng.random(E) < 0.3, 1.0 + 3.0 * rng.random(E), 1.0))
+    asks = []
+    for start, goal in rng.uniform([0.5, 0.5], [11.5, 5.5], (12, 2, 2)):
+        avoid = {int(e): 4.0 for e in rng.integers(0, E, 10)} if rng.random() < 0.5 else None
+        asks.append((start, goal, bool(rng.random() < 0.5), avoid))
+    together = router.plan_batch(asks)
+    alone = [_router(_pillar_hall()) for _ in asks]
+    for r in alone:
+        r.set_congestion(router._slow)
+    for (start, goal, sight, avoid), a, r in zip(asks, together, alone, strict=True):
+        b = r.plan(start, goal, try_line_of_sight=sight, avoid=avoid)
+        assert (a is None) == (b is None)
+        assert a is None or b is None or (a[0].tobytes() == b[0].tobytes() and a[1].tobytes() == b[1].tobytes())

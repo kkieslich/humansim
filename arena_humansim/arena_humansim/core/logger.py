@@ -34,13 +34,23 @@ class SimulationLogger:
         agent_id: int,
         params: SampledParams,
         agent_type_name: str,
+        tick: int | None = None,
+        source: str = "",
+        arrival_tick: int | None = None,
     ):
-        record = {
+        """A spawn; a source's arrival also gives the tick it arrived, it waited outside until `tick`."""
+        record: dict[str, object] = {
             "event": "spawn",
             "agent_id": agent_id,
             "agent_type": agent_type_name,
             "params": attrs.asdict(params),
         }
+        if tick is not None:
+            record["tick"] = tick
+        if source:
+            record["source"] = source
+        if arrival_tick is not None:
+            record["arrival_tick"] = arrival_tick
         self._log_file.write(json.dumps(record, separators=(",", ":")) + "\n")
 
     def record_seed(self, seed: int) -> None:

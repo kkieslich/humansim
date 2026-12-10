@@ -54,6 +54,16 @@ def test_a_route_down_a_corridor_runs_at_the_offset_from_the_wall_on_the_preferr
     assert _between(points, 4.0, 26.0)[:, 1] == pytest.approx(y)
 
 
+@pytest.mark.parametrize("slant", [0.0, 6.0, 12.0, 20.0])
+def test_a_route_at_a_slant_to_the_wall_keeps_the_offset_square_to_the_wall(slant: float) -> None:
+    """The offset is measured square to the wall, not along the route's normal (which meets a slanted wall 1/cos
+    further off): a base route rising at `slant` degrees from a wall still runs `OFFSET` from it."""
+    rise = np.tan(np.radians(slant))
+    route = np.array([(1.0, 1.0), (21.0, 1.0 + 20.0 * rise)])
+    points = _trail(CORRIDOR[:1], route, prefer=-1.0, either=False, reach=10.0)
+    assert _between(points, 6.0, 15.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
+
+
 def test_without_a_preferred_side_the_nearer_wall_is_followed() -> None:
     points = _trail(CORRIDOR, np.array([(1.0, 1.0), (29.0, 1.0)]), prefer=0.0)
     assert _between(points, 4.0, 26.0)[:, 1] == pytest.approx(OFFSET)
@@ -260,3 +270,57 @@ def test_an_outer_corner_point_keeps_more_than_the_body_clearance_from_the_walls
     _, clearance = _world(walls)
     points = _trail(walls, np.array([(2.0, 2.0), (20.0, 2.0), (20.0, 18.0)]), prefer=-1.0)
     assert clearance(points).min() >= BODY - 1e-6
+
+
+def _hug_south(width: float, length: float = 100.0) -> tuple[list[Segment], np.ndarray]:
+    """A corridor `width` wide and `length` long along x and an eastbound route 0.6 m off its south wall (the lane
+    side, left, is the far wall)."""
+    return [((0.0, 0.0), (length, 0.0)), ((0.0, width), (length, width))], np.array([(1.0, 0.6), (length - 1.0, 0.6)])
+
+
+def test_the_lane_side_wall_of_a_two_way_corridor_is_trailed_though_beyond_reach() -> None:
+    """8 m corridor (no wider than twice the reach): the far, lane-side wall is trailed, and the way across it never
+    leaves the reach of both walls."""
+    walls, route = _hug_south(8.0)
+    points = _trail(walls, route, prefer=1.0)
+    assert _between(points, 30.0, 70.0)[:, 1] == pytest.approx(8.0 - OFFSET, abs=1e-3)
+    _, clearance = _world(walls)
+    assert clearance(sample(points, 0.1)[0]).max() <= REACH
+
+
+def test_the_lane_side_wall_is_taken_only_where_the_run_along_it_is_worth_the_way_across() -> None:
+    """The other side costs `OTHER_SIDE` per metre, the way across and back a metre per metre: along 40 m of corridor
+    (2 x 7 m across against 0.25 x 38 m) the near wall stays."""
+    walls, route = _hug_south(8.0, 40.0)
+    points = _trail(walls, route, prefer=1.0)
+    assert _between(points, 12.0, 28.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
+
+
+def test_a_corridor_wider_than_twice_the_reach_keeps_the_nearer_wall() -> None:
+    walls, route = _hug_south(10.0)
+    points = _trail(walls, route, prefer=1.0)
+    assert _between(points, 30.0, 70.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
+
+
+def test_with_one_wall_only_the_nearer_wall_is_trailed_whatever_the_lane_side() -> None:
+    walls, route = _hug_south(8.0)
+    points = _trail(walls[:1], route, prefer=1.0)
+    assert _between(points, 30.0, 70.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
+
+
+def test_a_far_wall_that_is_no_guide_wall_is_no_lane_wall() -> None:
+    """Only guide walls count (`guide_cast`): where the far wall is none (a closed pillar ring, an island), the near
+    wall is trailed."""
+    walls, route = _hug_south(8.0)
+    cast, clearance = _world(walls)
+    guide, _ = _world(walls[:1])
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, guide_cast=guide)
+    assert _between(shaped.points, 30.0, 70.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
+
+
+def test_a_tactile_strip_in_reach_stays_first_over_the_lane_side_wall() -> None:
+    walls, route = _hug_south(8.0)
+    cast, clearance = _world(walls)
+    strip = WallGrid([((0.0, 2.0), (100.0, 2.0))])
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, tactile_cast=lambda o, d, f: cast_rays(strip, o, d, f))
+    assert _between(shaped.points, 30.0, 70.0)[:, 1] == pytest.approx(2.0, abs=1e-3)

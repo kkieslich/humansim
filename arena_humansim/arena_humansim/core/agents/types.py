@@ -520,8 +520,6 @@ class LocomotionDist:
     speed_amplitude_scale: ParamDist = attrs.field(default=ParamDist(1.0), converter=_as_paramdist)
     lateral_profile: Harmonics = attrs.field(default=(), converter=_as_harmonics)
     footprint_length: ParamDist = attrs.field(factory=_zero_dist, converter=_as_paramdist)
-    recovery_stall_after_s: ParamDist = attrs.field(factory=_zero_dist, converter=_as_paramdist)
-    recovery_reverse_m: ParamDist = attrs.field(factory=_zero_dist, converter=_as_paramdist)
 
 
 def _block[T: attrs.AttrsInstance](cls: type[T], name: str) -> Callable[[object], T]:
@@ -665,8 +663,6 @@ class SampledLocomotion:
     speed_amplitude_scale: float = 1.0
     lateral_profile: Harmonics = attrs.field(default=(), converter=_as_harmonics)
     footprint_length: float = 0.0
-    recovery_stall_after_s: float = 0.0
-    recovery_reverse_m: float = 0.0
 
 
 @attrs.frozen
@@ -744,8 +740,6 @@ def _sample_locomotion(agent_type: AgentType, rng: np.random.Generator) -> Sampl
         speed_amplitude_scale=_sample_dist(loc.speed_amplitude_scale, rng),
         lateral_profile=loc.lateral_profile,
         footprint_length=_sample_dist(loc.footprint_length, rng),
-        recovery_stall_after_s=_sample_dist(loc.recovery_stall_after_s, rng),
-        recovery_reverse_m=_sample_dist(loc.recovery_reverse_m, rng),
     )
 
 

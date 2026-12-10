@@ -404,20 +404,25 @@ def test_path_costs_are_the_path_costs_one_by_one(planner: NavMeshPlanner) -> No
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
-def test_lane_shifts_of_many_routes_at_once_are_those_one_by_one(side: str) -> None:
-    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, lane_side=side, lane_offset=0.4)
+def test_lane_routes_of_many_starts_at_once_are_those_one_by_one(side: str) -> None:
+    """Routes planned for many starts at once (`plan_many`, one search tree towards the goal) are the ones each start
+    gets alone (`plan` on the same tree), lanes and all; and the lanes move routes off their lane-free shape."""
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, lane_side=side, lane_weight=0.4)
     planner.set_walls(WALLS)
     router = planner._router
     assert router is not None
     rng = np.random.default_rng(7)
-    starts = [Pose2D(x=float(rng.uniform(1.0, 9.0)), y=float(rng.uniform(1.0, 9.0))) for _ in range(30)]
-    starts += [Pose2D(x=float(rng.uniform(21.0, 29.0)), y=float(rng.uniform(1.0, 9.0))) for _ in range(30)]
-    found = [np.array([(p.x, p.y) for p in path]) for path in planner.paths([(s, IN_B if s.x < 15.0 else IN_A) for s in starts]) if path]
-    # the routes over the corridor turn four corners; a short two-point step outside stays as it is
-    polylines = [*found, *(np.array([(4.5, y), (4.5, 14.0), (14.0, 20.5), (24.5, 14.0), (24.5, 8.0)]) for y in (2.0, 5.0)), np.array([(1.0, 1.0), (2.0, 2.0)])]
-    assert sum(len(p) >= 3 for p in polylines) > 20
-    many = planner._lanes_many(router, polylines)
-    for polyline, batched in zip(polylines, many, strict=True):
-        alone = planner._lanes(router, polyline)
-        assert batched.tobytes() == alone.tobytes()
-    assert any(not np.array_equal(b, p) for b, p in zip(many, polylines, strict=True))
+    starts = np.array([(rng.uniform(1.0, 9.0), rng.uniform(1.0, 9.0)) for _ in range(30)])
+    goal = np.array([IN_B.x, IN_B.y])
+    many = router.plan_many(starts, goal)
+    assert sum(route is not None and len(route[0]) >= 3 for route in many) > 20
+    for start, route in zip(starts, many, strict=True):
+        alone = router.plan(start, goal)
+        assert (route is None) == (alone is None)
+        if route is not None and alone is not None:
+            assert np.allclose(route[0], alone[0], atol=1e-9)
+    plain = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, lane_side="none")
+    plain.set_walls(WALLS)
+    assert plain._router is not None
+    free = plain._router.plan_many(starts, goal)
+    assert any(a is not None and b is not None and (len(a[0]) != len(b[0]) or not np.allclose(a[0], b[0])) for a, b in zip(many, free, strict=True))

@@ -13,7 +13,7 @@ import attrs
 import numpy as np
 
 from arena_humansim.core.agents.base import BaseAgent
-from arena_humansim.global_planner import LANE_OFFSET_M
+from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
@@ -164,7 +164,7 @@ BEYOND = (127.35, 46.1)
 
 
 def _planner() -> NavMeshPlanner:
-    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_offset=LANE_OFFSET_M)
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
     planner.set_walls([*WALLS, *GATES, *BOX])
     planner.set_timing(0.05, 8.0)
     planner.set_areas(HALVES)
@@ -306,7 +306,7 @@ def test_an_agent_class_that_climbs_every_kind_needs_no_walled_off_mesh() -> Non
 
 
 def test_prepare_before_the_walls_builds_once_the_walls_and_halves_come(agent_factory: Callable[..., BaseAgent]) -> None:
-    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_offset=LANE_OFFSET_M)
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
     planner.set_timing(0.05, 8.0)
     planner.prepare((), [0.325])
     planner.set_walls([*WALLS, *GATES, *BOX])

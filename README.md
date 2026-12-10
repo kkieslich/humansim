@@ -109,6 +109,7 @@ Every interaction follows a single flow: a BT `SeekNode` emits a SEEK command, I
 ## Spawning & Despawning
 
 - **Sources** come in two types. `type: poisson` (default) emits at the `rate_profile` and loses arrivals over `max_concurrent`. `type: max` holds `max_concurrent` agents alive, refilling on despawn, and takes no `rate_profile`. Both respect `max_total`.
+- **Backlog**: an arrival spawns only where its body clears every other body and every wall by `SPAWN_GAP` (0.05 m). It tries the place drawn at its arrival first, then fresh places from its own `(seed, source, release index)` stream. An arrival that finds none waits outside in its source's FIFO backlog and holds back the later arrivals of that source. The arrival process does not depend on the room: a waiting arrival counts as alive (`max_concurrent`) and is not in `agent_states`. `spawn_backlog` (a JSON string, latched, sent at every change and recorded in the bag) gives per source the arrivals waiting now and the wait of the first of them, plus counters since the reset (`arrived`, `released`, `delayed`, `dropped`, `wait_s_sum`, `wait_s_max`).
 - **Sinks** absorb the agents released for them once inside (within `absorption_radius`, or the polygon) and heading for them: a waypoint walker whose current waypoint lies in the sink, a behavior-tree agent whose moving navigate target lies in it. One passing through or standing in it stays
 - Agents are routed from source to sink via weighted `sink_affinity`
 - TTL-based removal as fallback
@@ -233,7 +234,7 @@ Config format and stage semantics: [`config/benchmark/README.md`](arena_humansim
 | `global_planner.lane_side` | `right` | Navmesh: the side of a passage routes keep to (`right`, `left`, `none`), and the side `sfm` walkers sidestep to from an oncoming walker |
 | `global_planner.lane_offset` | `0.76` | Navmesh: how far a route's inner corners move to the lane side where the clearance allows (the whole offset, half of it, or none), m |
 | `global_planner.congestion_interval` | `5.0` | Navmesh: every this many sim seconds routes weigh each passage by its current density (Weidmann's speed-density relation), `0` = off |
-| `global_planner.stall_time` | `8.0` | An agent that moves less than 0.3 m in this many sim seconds plans its route anew, `0` = never |
+| `global_planner.stall_time` | `8.0` | An agent that advances less than 0.3 m along its route in this many sim seconds plans anew round the passage it is stuck in, `0` = never |
 | `local_planner` | `sfm` | Default local planner module name |
 | `local_planner.<key>` | `0` | Mean of a local planner param (`relaxation_time`, `repulsion_strength`, `repulsion_range`, `anisotropy`, and for `hsfm` `lateral_gain`, `lateral_damping`, `angular_gain`, `angular_damping`). `0` leaves the agent type's own value |
 | `animation` | `noop` | Animation module name |

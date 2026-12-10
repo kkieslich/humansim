@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 from arena_humansim.core import interaction_classes
 from arena_humansim.core.agent_manager import AgentManager
-from arena_humansim.core.locomotion import MODE_NORMAL, MODE_REVERSE
 from arena_humansim.core.pool import KIND_ROBOT, AgentPool
 from arena_humansim.local_planner.hsfm import HSFMPlanner
 from arena_humansim.utils.scenario import (
@@ -190,7 +189,7 @@ def test_integrator_leaves_the_heading_of_extension_owned_rows_to_the_extension(
     cart_yaml = tmp_path / "cart.yaml"
     cart_yaml.write_text("name: cart\nextends: adult\nlocomotion:\n  kinematics: along_heading\n")
     glider_yaml = tmp_path / "glider.yaml"
-    glider_yaml.write_text("name: glider\nextends: adult\nlocomotion:\n  recovery: {stall_after_s: 1.0, reverse_m: 0.3}\n")
+    glider_yaml.write_text("name: glider\nextends: adult\nlocomotion:\n  kinematics: holonomic\n")
     mgr = manager_factory(_corridor("integrator_heading_corridor", local_planner="sfm"), node_name="test_integrator_heading_corridor")
     cart = _spawn(mgr, str(cart_yaml), -5.0, 0.0, 6.0, y=-0.8)
     glider = _spawn(mgr, str(glider_yaml), -3.0, 0.0, 6.0, y=0.0)
@@ -202,13 +201,11 @@ def test_integrator_leaves_the_heading_of_extension_owned_rows_to_the_extension(
 
     pool.theta[rows] = 0.0
     pool.vel[rows] = (-0.3, 0.0)
-    ext.mode[pool.idx(glider)] = MODE_REVERSE
     mgr._integrate_state_vectorized(pool)
     assert pool.theta[pool.idx(cart)] == 0.0
-    assert pool.theta[pool.idx(glider)] == 0.0
+    assert abs(pool.theta[pool.idx(glider)]) == pytest.approx(_turn_step(pool, pool.idx(glider), 0.3))
     assert abs(pool.theta[pool.idx(walker)]) == pytest.approx(_turn_step(pool, pool.idx(walker), 0.3))
 
-    ext.mode[pool.idx(glider)] = MODE_NORMAL
     pool.theta[rows] = 0.0
     pool.vel[rows] = (0.0, 0.3)
     mgr._integrate_state_vectorized(pool)

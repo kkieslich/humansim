@@ -24,7 +24,6 @@ locomotion:
   speed_profile: {harmonics: []}
   lateral_profile: {harmonics: []}
   footprint_length: 1.1
-  recovery: {stall_after_s: 3.0, reverse_m: 0.3}
 
 pose:
   walk: &held_pose

@@ -1,10 +1,13 @@
 import math
+from collections import deque
 from collections.abc import Callable, Sequence
 
+import attrs
 import numpy as np
 
 from arena_humansim.utils.lanes import build_track, truncated_normal
 from arena_humansim.utils.loggable import Loggable
+from arena_humansim.utils.mesh import SegIndex
 from arena_humansim.utils.rng import RNG, derive_seed
 from arena_humansim.utils.types import (
     AgentLifetime,
@@ -17,11 +20,73 @@ from arena_humansim.utils.types import (
     SourceConfig,
     SourceType,
     SpawnRequest,
+    Track,
     WaypointMode,
 )
 
+#: Clearance an arrival keeps from every other body and from every wall on top of its own radius [m]
+SPAWN_GAP = 0.05
+#: Places an arrival at the head of its source's backlog tries per tick: the one drawn at its arrival, then fresh draws
+SPAWN_TRIES = 8
+#: A head of a backlog that waited this long is logged once, a source whose area never clears is never silent [s]
+LONG_WAIT_S = 60.0
+
+
+class SpawnSpace:
+    """The bodies and walls a spawn must keep clear of: its radius plus `gap` from every body (radius to radius) and
+    from every wall. Bodies placed this tick are taken into account for the next ones."""
+
+    def __init__(self, centres: np.ndarray, radii: np.ndarray, walls: SegIndex | None, gap: float = SPAWN_GAP) -> None:
+        self._centres = np.asarray(centres, dtype=np.float64).reshape(-1, 2)
+        self._radii = np.asarray(radii, dtype=np.float64).reshape(-1)
+        self._walls = walls
+        self._gap = gap
+
+    def first_free(self, xy: np.ndarray, radius: float) -> int:
+        """Index of the first free place among `xy` (k, 2) for a body of `radius`, -1 when none is."""
+        free = np.ones(len(xy), dtype=bool)
+        if len(self._radii):
+            d = np.hypot(xy[:, None, 0] - self._centres[None, :, 0], xy[:, None, 1] - self._centres[None, :, 1])
+            free &= (d >= radius + self._radii[None, :] + self._gap).all(axis=1)
+        if self._walls is not None and free.any():
+            reach = radius + self._gap
+            free &= self._walls.point_clearance(xy, reach) >= reach
+        hits = np.flatnonzero(free)
+        return int(hits[0]) if len(hits) else -1
+
+    def take(self, x: float, y: float, radius: float) -> None:
+        self._centres = np.vstack([self._centres, [[x, y]]])
+        self._radii = np.append(self._radii, radius)
+
+
+@attrs.define
+class _Arrival:
+    """An arrival waiting in its source's backlog. `lane_q` is the lane offset it keeps at any place it is moved to."""
+
+    req: SpawnRequest
+    tick: int
+    lane_q: float | None = None
+    place: np.random.Generator | None = None
+
+
+@attrs.define
+class BacklogStats:
+    """Per source: arrivals, releases and their waits since the last reset. Waits are in ticks, released counts every
+    release, delayed the ones that waited at least one tick."""
+
+    arrived: int = 0
+    released: int = 0
+    delayed: int = 0
+    dropped: int = 0
+    wait_ticks_sum: int = 0
+    wait_ticks_max: int = 0
+
 
 class SpawnScheduler(Loggable):
+    """Draws each source's arrivals (Poisson or up to max_concurrent) and keeps them in a per-source FIFO backlog
+    until there is room to spawn them. An arrival counts as alive from its arrival: it is in the scene, waiting outside
+    the source area. The arrival process does not depend on the room, so the demand is the configured one."""
+
     def __init__(self, rng: RNG | np.random.Generator, allocate_id: Callable[[], int] | None = None):
         self._sources: dict[str, SourceConfig] = {}
         self._sinks: dict[str, SinkConfig] = {}
@@ -33,6 +98,11 @@ class SpawnScheduler(Loggable):
         self._streams: dict[str, np.random.Generator] = {}
         self._local_next_id = 1
         self._allocate_id = allocate_id if allocate_id is not None else self._allocate_local_id
+        self._backlog: dict[str, deque[_Arrival]] = {}
+        self._stats: dict[str, BacklogStats] = {}
+        self._long_wait_logged: set[str] = set()
+        #: set when an arrival, release or drop changed the backlog, cleared by `backlog_state`
+        self.backlog_changed = False
 
     def _allocate_local_id(self) -> int:
         aid = self._local_next_id
@@ -55,7 +125,13 @@ class SpawnScheduler(Loggable):
     def _event_stream(self, name: str) -> np.random.Generator:
         return np.random.default_rng(self._seed(name))
 
-    def tick(self, tick_count: int, dt: float) -> list[SpawnRequest]:
+    def tick(self, tick_count: int, dt: float, space: SpawnSpace | None = None) -> list[SpawnRequest]:
+        """This tick's arrivals and the releases from the backlogs: without a space, every arrival is released at once."""
+        self.arrive(tick_count, dt)
+        return self.release(tick_count, dt, space)
+
+    def arrive(self, tick_count: int, dt: float) -> list[SpawnRequest]:
+        """Draw this tick's arrivals and append them to their sources' backlogs."""
         sim_time_s = tick_count * dt
         requests = []
         for src in self._sources.values():
@@ -74,18 +150,139 @@ class SpawnScheduler(Loggable):
                     n = min(n, src.max_concurrent - alive)
             if src.max_total > 0:
                 n = min(n, src.max_total - total)
+            queue = self._backlog.setdefault(src.name, deque())
+            stats = self._stats.setdefault(src.name, BacklogStats())
             for _ in range(max(0, n)):
-                req = self._sample_spawn_request(src, tick_count, total)
-                req.agent_id = self._allocate_id()
-                requests.append(req)
+                arrival = self._sample_arrival(src, tick_count, total)
+                arrival.req.agent_id = self._allocate_id()
+                queue.append(arrival)
+                requests.append(arrival.req)
+                stats.arrived += 1
                 alive += 1
                 total += 1
             self._alive_count[src.name] = alive
             self._total_count[src.name] = total
 
         if requests:
-            self._logger.debug(f"Tick {tick_count}: {len(requests)} spawn request(s)")
+            self.backlog_changed = True
+            self._logger.debug(f"Tick {tick_count}: {len(requests)} arrival(s)")
         return requests
+
+    def release(self, tick_count: int, dt: float, space: SpawnSpace | None = None) -> list[SpawnRequest]:
+        """Release each backlog in arrival order while its head finds a free place in `space` (all of it without one).
+        A head that finds none holds its source's later arrivals back. A suspended lane source holds its backlog."""
+        out: list[SpawnRequest] = []
+        for name, queue in self._backlog.items():
+            src = self._sources.get(name)
+            if src is None or (src.lane_config is not None and src.lane is None):
+                continue
+            stats = self._stats[name]
+            while queue:
+                arrival = queue[0]
+                if space is not None and not self._place(src, arrival, space):
+                    break
+                queue.popleft()
+                wait = tick_count - arrival.tick
+                arrival.req.lifetime.spawn_tick = tick_count
+                stats.released += 1
+                stats.delayed += wait > 0
+                stats.wait_ticks_sum += wait
+                stats.wait_ticks_max = max(stats.wait_ticks_max, wait)
+                self.backlog_changed = True
+                out.append(arrival.req)
+            if queue and (tick_count - queue[0].tick) * dt >= LONG_WAIT_S and name not in self._long_wait_logged:
+                self._long_wait_logged.add(name)
+                self._logger.warning(f"source {name!r}: {len(queue)} arrival(s) waiting, the first for {(tick_count - queue[0].tick) * dt:.0f} s without room to spawn")
+            elif not queue:
+                self._long_wait_logged.discard(name)
+        if out:
+            self._logger.debug(f"Tick {tick_count}: {len(out)} spawn request(s)")
+        return out
+
+    def _place(self, src: SourceConfig, arrival: _Arrival, space: SpawnSpace) -> bool:
+        """Move the arrival to the first free place among the one drawn at its arrival and fresh draws from its own
+        stream, and take that place in `space`. False when none is free."""
+        req = arrival.req
+        radius = req.agent_radius
+        if space.first_free(np.array([[req.pose.x, req.pose.y]]), radius) == 0:
+            space.take(req.pose.x, req.pose.y, radius)
+            return True
+        tries = self._alternatives(src, arrival)
+        if not tries:
+            return False
+        k = space.first_free(np.array([[pose.x, pose.y] for pose, _ in tries]), radius)
+        if k < 0:
+            return False
+        pose, track = tries[k]
+        if track is not None:
+            req.waypoints, req.waypoint_radii = track.points, track.radii
+        req.pose = pose
+        space.take(pose.x, pose.y, radius)
+        return True
+
+    def _alternatives(self, src: SourceConfig, arrival: _Arrival) -> list[tuple[Pose2D, Track | None]]:
+        """SPAWN_TRIES - 1 fresh places in the source area: in a lane, the arrival keeps its lane offset and moves along
+        the spawn length. None for an area without extent."""
+        if arrival.place is None:
+            arrival.place = self._event_stream(f"{src.name}/event/{arrival.req.lifetime.source_seq}/place")
+        rng = arrival.place
+        out: list[tuple[Pose2D, Track | None]] = []
+        if src.lane is not None and arrival.lane_q is not None:
+            if src.lane.settings.spawn_length <= 0.0:
+                return out
+            for _ in range(SPAWN_TRIES - 1):
+                track = build_track(src.lane, arrival.lane_q, float(rng.uniform(0.0, src.lane.settings.spawn_length)))
+                out.append((_track_pose(track), track))
+            return out
+        if not _has_extent(src.shape):
+            return out
+        goal = arrival.req.waypoints[0] if arrival.req.waypoints else None
+        for _ in range(SPAWN_TRIES - 1):
+            pose = self._sample_pose_in_shape(src.pose, src.shape, rng)
+            if goal is not None:
+                pose.theta = math.atan2(goal.y - pose.y, goal.x - pose.x)
+            out.append((pose, None))
+        return out
+
+    def drop_backlog(self, name: str | None = None) -> list[int]:
+        """Drop the waiting arrivals of one source (all when None); they leave the alive count. Their agent ids."""
+        names = list(self._backlog) if name is None else [name]
+        dropped: list[int] = []
+        for key in names:
+            queue = self._backlog.get(key)
+            if not queue:
+                continue
+            dropped.extend(arrival.req.agent_id for arrival in queue)
+            if key in self._alive_count:
+                self._alive_count[key] = max(0, self._alive_count[key] - len(queue))
+            self._stats[key].dropped += len(queue)
+            queue.clear()
+            self._long_wait_logged.discard(key)
+            self.backlog_changed = True
+        return dropped
+
+    @property
+    def waiting(self) -> int:
+        return sum(len(queue) for queue in self._backlog.values())
+
+    def backlog_state(self, tick_count: int, dt: float) -> dict[str, dict[str, float | int]]:
+        """Per source: arrivals waiting outside now and the wait of the first of them, and the counters since the reset
+        (waits in seconds). Clears `backlog_changed`."""
+        self.backlog_changed = False
+        state: dict[str, dict[str, float | int]] = {}
+        for name, stats in self._stats.items():
+            queue = self._backlog.get(name) or ()
+            state[name] = {
+                "waiting": len(queue),
+                "head_wait_s": round((tick_count - queue[0].tick) * dt, 3) if queue else 0.0,
+                "arrived": stats.arrived,
+                "released": stats.released,
+                "delayed": stats.delayed,
+                "dropped": stats.dropped,
+                "wait_s_sum": round(stats.wait_ticks_sum * dt, 3),
+                "wait_s_max": round(stats.wait_ticks_max * dt, 3),
+            }
+        return state
 
     def register_agent(self, agent_id: int, source_name: str) -> None:
         self._agent_source[agent_id] = source_name
@@ -116,12 +313,16 @@ class SpawnScheduler(Loggable):
         self._logger.info(f"Source added: {config.name}")
         return config.name
 
-    def remove_source(self, name: str) -> None:
+    def remove_source(self, name: str) -> list[int]:
+        """Remove a source and drop its backlog: the agent ids of the dropped arrivals."""
         self._sources.pop(name, None)
         self._logger.info(f"Source removed: {name}")
+        return self.drop_backlog(name)
 
-    def clear_sources(self) -> None:
+    def clear_sources(self) -> list[int]:
+        """Remove every source and drop the backlogs: the agent ids of the dropped arrivals."""
         self._sources.clear()
+        return self.drop_backlog()
 
     def set_sinks(self, sinks: dict[str, SinkConfig]) -> None:
         self._sinks = sinks
@@ -132,6 +333,10 @@ class SpawnScheduler(Loggable):
         self._agent_source.clear()
         self._streams.clear()
         self._local_next_id = 1
+        self._backlog.clear()
+        self._stats.clear()
+        self._long_wait_logged.clear()
+        self.backlog_changed = True
 
     @staticmethod
     def _interpolate_rate(profile: Sequence[RateKeyframe], t: float) -> float:
@@ -154,23 +359,29 @@ class SpawnScheduler(Loggable):
 
         return profile[-1].rate
 
-    def _sample_lane_spawn_request(self, src: SourceConfig, lane: Lane, tick_count: int, seq: int) -> SpawnRequest:
+    def _sample_arrival(self, src: SourceConfig, tick_count: int, seq: int) -> _Arrival:
+        if src.lane is not None:
+            req, q = self._sample_lane_spawn_request(src, src.lane, tick_count, seq)
+            return _Arrival(req=req, tick=tick_count, lane_q=q)
+        return _Arrival(req=self._sample_spawn_request(src, tick_count, seq), tick=tick_count)
+
+    def _sample_lane_spawn_request(self, src: SourceConfig, lane: Lane, tick_count: int, seq: int) -> tuple[SpawnRequest, float]:
         tmpl = src.agent
         rng = self._event_stream(f"{src.name}/event/{seq}")
         desired_velocity = rng.uniform(tmpl.desired_velocity_min, tmpl.desired_velocity_max)
         q = truncated_normal(lane.settings.sigma_q, rng)
         s0 = float(rng.uniform(0.0, lane.settings.spawn_length))
         track = build_track(lane, q, s0)
-        first, second = track.points[0], track.points[1]
-        pose = Pose2D(x=first.x, y=first.y, theta=math.atan2(second.y - first.y, second.x - first.x))
+        pose = _track_pose(track)
         lifetime = AgentLifetime(
             source_name=src.name,
             source_seq=seq,
             spawn_tick=tick_count,
+            arrival_tick=tick_count,
             target_sink_name=tmpl.sink_affinity[0].sink_name,
         )
         robot_awareness = tmpl.robot_awareness if tmpl.robot_awareness is not None else tmpl.robot_aware
-        return SpawnRequest(
+        req = SpawnRequest(
             pose=pose,
             desired_velocity=desired_velocity,
             agent_radius=tmpl.agent_radius,
@@ -181,10 +392,11 @@ class SpawnScheduler(Loggable):
             waypoint_radii=track.radii,
             waypoint_mode=WaypointMode.ONCE,
         )
+        return req, q
 
     def _sample_spawn_request(self, src: SourceConfig, tick_count: int, seq: int) -> SpawnRequest:
         if src.lane is not None:
-            return self._sample_lane_spawn_request(src, src.lane, tick_count, seq)
+            return self._sample_lane_spawn_request(src, src.lane, tick_count, seq)[0]
         tmpl = src.agent
         rng = self._event_stream(f"{src.name}/event/{seq}")
 
@@ -209,6 +421,7 @@ class SpawnScheduler(Loggable):
             source_name=src.name,
             source_seq=seq,
             spawn_tick=tick_count,
+            arrival_tick=tick_count,
             target_sink_name=target_sink_name,
         )
 
@@ -273,6 +486,17 @@ class SpawnScheduler(Loggable):
         x = center.x + w * a.x + u * b.x + v * c.x
         y = center.y + w * a.y + u * b.y + v * c.y
         return Pose2D(x=x, y=y, theta=0.0)
+
+
+def _track_pose(track: Track) -> Pose2D:
+    first, second = track.points[0], track.points[1]
+    return Pose2D(x=first.x, y=first.y, theta=math.atan2(second.y - first.y, second.x - first.x))
+
+
+def _has_extent(shape: Shape) -> bool:
+    if shape.type == ShapeType.CIRCLE:
+        return shape.radius > 0
+    return len(shape.vertices) >= 3
 
 
 def _cross(o: Pose2D, a: Pose2D, b: Pose2D) -> float:

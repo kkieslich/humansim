@@ -24,10 +24,11 @@ GLOBAL_PLANNER_INFLATION_RADIUS = Param[float]("global_planner.inflation_radius"
 GLOBAL_PLANNER_RESOLUTION = Param[float]("global_planner.resolution", 0.2, "Planning grid cell size in meters.", constraint=Range(0.01, 5.0))
 #: The sides of a passage a route can keep to, relative to the walking direction (`global_planner.lane_side`)
 LANE_SIDES = ("none", "right", "left")
-#: How far a route's inner corners move to the lane side by default (`global_planner.lane_offset`): Fruin's 0.76 m walking
-#: lane. At a bend both directions wrap the same inner corner; the one with the inside of the bend on its lane side cannot
-#: move further in (the wall), so the other one's offset is all the room between them [m]
-LANE_OFFSET_M = 0.76
+#: How much more a route's step costs per metre walked on the far side of its corridor's centre (`global_planner.lane_weight`):
+#: 1 prices it as walking twice as far, so a route crosses into the other half only to save as much again (a goal on the
+#: far side, a corner the other half cuts by more than its length). A convention of ours; the side itself is the one
+#: counter-flows separate into (Helbing et al. 2001; Moussaid et al. 2009)
+LANE_WEIGHT = 1.0
 GLOBAL_PLANNER_COMFORT_RADIUS = Param[float]("global_planner.comfort_radius", 0.6, "Preferred wall clearance of navmesh paths in meters, relaxed in narrow passages.", constraint=Range(0.0, 5.0))
 GLOBAL_PLANNER_CLEARANCE_MARGIN = Param[float](
     "global_planner.clearance_margin",
@@ -36,9 +37,9 @@ GLOBAL_PLANNER_CLEARANCE_MARGIN = Param[float](
     constraint=Range(0.0, 2.0),
 )
 GLOBAL_PLANNER_LANE_SIDE = Param[str]("global_planner.lane_side", "right", "Navmesh: the side of a passage a route keeps to, relative to the walking direction; a consistent side preference makes counter-flows separate into lanes (Helbing et al. 2001; Moussaid et al. 2009).", constraint=Choices(*LANE_SIDES))
-GLOBAL_PLANNER_LANE_OFFSET = Param[float]("global_planner.lane_offset", LANE_OFFSET_M, "Navmesh: how far a route's inner corners move to the lane side where the clearance allows (the whole offset, half of it, or none) [m]; 0.76 is Fruin's walking lane.", constraint=Range(0.0, 2.0))
+GLOBAL_PLANNER_LANE_WEIGHT = Param[float]("global_planner.lane_weight", LANE_WEIGHT, "Navmesh: how much more a route's step costs per metre walked on the far side of its corridor's centre (the lane of the other direction); 0 keeps no lanes.", constraint=Range(0.0, 10.0))
 GLOBAL_PLANNER_CONGESTION_INTERVAL = Param[float]("global_planner.congestion_interval", 5.0, "Navmesh: every this many seconds routes weigh each passage by how much slower walkers move there at its current density, by Weidmann's speed-density relation (0 = off) [s].", constraint=Range(0.0, 600.0))
-GLOBAL_PLANNER_STALL_TIME = Param[float]("global_planner.stall_time", 8.0, "An agent that moves less than 0.3 m in this long plans its route anew (0 = never) [s].", constraint=Range(0.0, 600.0))
+GLOBAL_PLANNER_STALL_TIME = Param[float]("global_planner.stall_time", 8.0, "An agent that advances less than 0.3 m along its route in this long plans anew round the passage it is stuck in (0 = never) [s].", constraint=Range(0.0, 600.0))
 LOCAL_PLANNER = Param[str]("local_planner", "sfm", "Default local planner module name.")
 LOCAL_PLANNER_PARAMS = Param[str]("local_planner_params", "", 'JSON applied once to the default local planner through apply_policy_params, e.g. {"kind_gains": {"human_robot": {"strength_scale": 1.5, "range_scale": 1.3}}} for SFM (empty = planner defaults).')
 FORCE_LOCAL_PLANNER = Param[bool]("force_local_planner", False, "Put every agent on local_planner, ignoring the scenario's per-agent policies.")
@@ -94,7 +95,7 @@ AGENT_MANAGER_PARAMS = (
     GLOBAL_PLANNER_COMFORT_RADIUS,
     GLOBAL_PLANNER_CLEARANCE_MARGIN,
     GLOBAL_PLANNER_LANE_SIDE,
-    GLOBAL_PLANNER_LANE_OFFSET,
+    GLOBAL_PLANNER_LANE_WEIGHT,
     GLOBAL_PLANNER_CONGESTION_INTERVAL,
     GLOBAL_PLANNER_STALL_TIME,
     LOCAL_PLANNER,

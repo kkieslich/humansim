@@ -11,7 +11,7 @@ import numpy as np
 
 from arena_humansim.core.agents import BaseAgent
 from arena_humansim.core.pool import KIND_ROBOT, PoolAware
-from arena_humansim.params import LANE_OFFSET_M, LANE_SIDES  # noqa: F401 - the node parameters' defaults, re-exported
+from arena_humansim.params import LANE_SIDES, LANE_WEIGHT  # noqa: F401 - the node parameters' defaults, re-exported
 from arena_humansim.utils import ModuleRegistry
 from arena_humansim.utils.loggable import Loggable
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D, Segment, Segments, WallAware
@@ -27,8 +27,17 @@ _registry: ModuleRegistry[GlobalPlanner] = ModuleRegistry()
 PlanRequest = tuple[int, Pose2D, Pose2D]
 
 DIRECT_RANGE = 3.0
-#: An agent that moves less than this in `stall_time` seconds has stalled [m]
+#: An agent whose own progress along its route (`route_progress`) stays under this for `stall_time` seconds has stalled
+#: [m]. Progress is the arc length it advanced along the route it followed: being pushed sideways, jostled back and
+#: forth or slipped past by others is none, and reaching the next waypoint or a new route is no reset either.
 STALL_M = 0.3
+#: A stalled agent plans anew with the passage it is stuck in priced up, for it alone: the stretch of its route this far
+#: ahead of it [m] (its own body length and about one body of a walker it faces), priced at the slowdown it met there
+#: (its desired speed over `STALL_M` per `stall_time`, at least `STUCK_FACTOR_MIN`). It remembers every passage it stalled
+#: in until it advances `STALL_M` along its route again (`_stuck`), so a later stall cannot send it back into one it left.
+STUCK_AHEAD, STUCK_FACTOR_MIN = 1.5, 2.0
+#: Legs of a route around its last passed waypoint that an agent's position is projected onto (`route_progress`)
+PROGRESS_LEGS = 5
 #: A walker that comes within this of its next waypoint has reached it and heads for the one after [m]. The social-force
 #: wall push keeps a body's middle about 0.07 m (one wall) to 0.14 m (two walls meeting) further from the walls than its
 #: radius (strength 3.0, range 0.1 against a pull of 1.5 m/s2), so a waypoint laid closer than that, as at a corner, can
@@ -95,6 +104,65 @@ def simplify_path(
     return [waypoints[i] for i in range(n) if not removed[i]]
 
 
+def _project(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per row the leg of legs a -> b (`(k, L, 2)`, NaN pads) nearest to p[k], the share along it and its length."""
+    d = b - a
+    ln = np.hypot(d[..., 0], d[..., 1])
+    r = p[:, None, :] - a
+    span = np.where(ln > 0.0, ln * ln, 1.0)
+    t = np.clip(np.where(ln > 0.0, (r[..., 0] * d[..., 0] + r[..., 1] * d[..., 1]) / span, 0.0), 0.0, 1.0)
+    dist = np.hypot(r[..., 0] - t * d[..., 0], r[..., 1] - t * d[..., 1])
+    j = np.argmin(np.where(np.isnan(dist), np.inf, dist), axis=1)
+    rows = np.arange(len(p))
+    return j, t[rows, j], ln
+
+
+def _legs(routes: Sequence[np.ndarray], idxs: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
+    """The `PROGRESS_LEGS` legs of each route from the waypoint before its last passed one (`idxs`) on, NaN-padded."""
+    a = np.full((len(routes), PROGRESS_LEGS, 2), np.nan)
+    b = np.full_like(a, np.nan)
+    for k, (points, idx) in enumerate(zip(routes, idxs, strict=True)):
+        window = points[max(idx - 1, 0) : max(idx - 1, 0) + PROGRESS_LEGS + 1]
+        m = len(window) - 1
+        if m > 0:
+            a[k, :m], b[k, :m] = window[:-1], window[1:]
+    return a, b
+
+
+def route_progress(routes: Sequence[np.ndarray], idxs: Sequence[int], before: np.ndarray, after: np.ndarray) -> np.ndarray:
+    """How far each agent advanced along its route [m] from `before` to `after` (`(k, 2)`): the arc length between the
+    points of the route nearest to the two positions, both taken on the same `PROGRESS_LEGS` legs around its last passed
+    waypoint (`idxs`), so a route folding back on itself further on does not catch them. Negative where it was pushed
+    back, zero where it only moved sideways."""
+    if not len(routes):
+        return np.zeros(0)
+    a, b = _legs(routes, idxs)
+    rows = np.arange(len(routes))
+    arcs = []
+    for p in (before, after):
+        j, t, ln = _project(a, b, np.asarray(p, dtype=np.float64))
+        start = np.nancumsum(ln, axis=1) - np.nan_to_num(ln)
+        arcs.append(start[rows, j] + t * ln[rows, j])
+    return np.nan_to_num(arcs[1] - arcs[0])
+
+
+def route_ahead(points: np.ndarray, idx: int, pos: np.ndarray, ahead: float) -> np.ndarray:
+    """The stretch of a route from the point nearest to `pos` (as `route_progress` finds it) to `ahead` further along."""
+    a, b = _legs([points], [idx])
+    j, t, ln = _project(a, b, np.asarray(pos, dtype=np.float64)[None])
+    lo = max(idx - 1, 0) + int(j[0])
+    here = points[lo] + float(t[0]) * (points[lo + 1] - points[lo]) if lo + 1 < len(points) else points[-1]
+    out, left = [here], ahead
+    for q in points[lo + 1 :]:
+        step = float(np.hypot(*(q - out[-1])))
+        if step >= left:
+            out.append(out[-1] + (q - out[-1]) * (left / step) if step > 0.0 else q)
+            break
+        out.append(q)
+        left -= step
+    return np.array(out, dtype=np.float64).reshape(-1, 2)
+
+
 @attrs.frozen
 class PassageCommand:
     """What a planner asks of a walker's locomotion until its next `compute`: steer along the route (`lane`), stop at
@@ -123,7 +191,15 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         self._dt = 0.05
         self._tick = 0
         self._stall_time = 0.0
-        self._progress: dict[int, tuple[float, float, int]] = {}
+        #: per walker its progress along its route (`_stalled`): where it was at the last `compute`, its odometer, and the
+        #: odometer and tick it last advanced `STALL_M` from
+        self._progress: dict[int, tuple[float, float, float, float, int]] = {}
+        #: per walker that stalled and has not advanced `STALL_M` along its route since: every stretch of route ahead it
+        #: stalled in, each with the factor its plans price that passage up by (`_plan` of a planner that can price it),
+        #: and its desired speed [m/s]
+        self._stuck: dict[int, tuple[list[tuple[np.ndarray, float]], float]] = {}
+        #: per walker how many plans its stalls asked for, for the record
+        self.stall_replans: dict[int, int] = {}
         #: the robots of the next `compute` (id: x, y, radius), where each stands since (x, y, tick), and per walker the
         #: robots standing still that blocked it (id: x, y, radius where it stands); a walker's progress over `BLOCK_WAIT_S`
         self._robots: Robots = {}
@@ -172,11 +248,14 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
                 deviations = dict(zip([agent_id for agent_id, _, _ in tracked], distances.tolist(), strict=True))
         unchanged = {aid for aid, d in deviations.items() if d <= self._replan_distance and self._path_cache[aid][0] == (round(navigate[aid].x, 3), round(navigate[aid].y, 3))}
         self._note_blockers(agents, agent_positions)
-        blind = self._blind(unchanged, agent_positions) | self._stalled(unchanged, agent_positions)
+        stalled = self._stalled(agent_positions, navigate, high_level_commands)
+        blind = self._blind(unchanged - stalled, agent_positions) | stalled
         congested = self._congested(unchanged - blind)
         unchanged -= blind | congested
         straight = [
-            aid for aid, target in navigate.items() if has_map and aid not in unchanged and aid not in congested and (pos := agent_positions.get(aid)) is not None and (math.hypot(target.x - pos.x, target.y - pos.y) <= DIRECT_RANGE or (aid in deviations and self._path_cache[aid][3] >= len(self._path_cache[aid][1]) - 2))
+            aid
+            for aid, target in navigate.items()
+            if has_map and aid not in unchanged and aid not in congested and aid not in stalled and (pos := agent_positions.get(aid)) is not None and (math.hypot(target.x - pos.x, target.y - pos.y) <= DIRECT_RANGE or (aid in deviations and self._path_cache[aid][3] >= len(self._path_cache[aid][1]) - 2))
         ]
         if straight:
             straight = [aid for aid in straight if self._takes_straight_legs(aid)]
@@ -219,6 +298,9 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             requests[agent_id] = (agent_pos, target)
 
         if requests:
+            for aid in requests:
+                if aid in stalled:
+                    self.stall_replans[aid] = self.stall_replans.get(aid, 0) + 1
             plans = self._plan([(agent_id, agent_pos, target) for agent_id, (agent_pos, target) in requests.items()])
             detours = [(agent_id, agent_pos, reachable) for agent_id, (agent_pos, target) in requests.items() if plans[agent_id] is None and (reachable := self._nearest_reachable(agent_pos, target, agent_id)) is not None]
             reach = {agent_id: reachable for agent_id, _, reachable in detours}
@@ -238,6 +320,13 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
                     continue
 
                 goal_key = (round(target.x, 3), round(target.y, 3))
+                cached = self._path_cache.get(agent_id)
+                if cached is not None and waypoints is cached[1]:
+                    # the planner kept the route the walker follows (`_plan` of a planner that weighs a switch)
+                    idx = self.advance_along_path(agent_pos, waypoints, cached[3], self._arrive(agent_id))
+                    self._path_cache[agent_id] = (cached[0], waypoints, cached[2], idx)
+                    goals[agent_id] = next_waypoint(waypoints, idx)
+                    continue
                 idx = self.advance_along_path(agent_pos, waypoints, 0, self._arrive(agent_id))
                 self._path_cache[agent_id] = (goal_key, waypoints, np.array([(w.x, w.y) for w in waypoints], dtype=np.float64).reshape(-1, 2), idx)
                 goals[agent_id] = next_waypoint(waypoints, idx)
@@ -274,26 +363,74 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         seen = (cast_rays(self._wall_grid[1], starts, ends - starts, 1.0) >= 1.0) | (np.hypot(*(ends - starts).T) < 1e-6)
         return {aid for aid, ok in zip(ids, seen.tolist(), strict=True) if not ok}
 
-    def _stalled(self, kept: set[int], positions: dict[int, Pose2D]) -> set[int]:
-        """The agents among `kept` that moved less than `STALL_M` in the last `stall_time` seconds (0: never): stuck in a
-        jam or against a wall, they plan anew, where a congestion-aware planner may find another way. Counts this
-        `compute` as one tick."""
+    def _stalled(self, positions: dict[int, Pose2D], navigate: dict[int, Pose2D], commands: dict[int, HighLevelCommand]) -> set[int]:
+        """The walkers whose own progress along their routes (`route_progress`, on the route each followed since the last
+        `compute`) stayed under `STALL_M` for `stall_time` seconds (0: never): stuck in a jam, head-on with others or
+        against a wall. Each plans anew with the passage it is stuck in priced up for it alone (`_stuck`): the stretch of
+        its route `STUCK_AHEAD` ahead, at the slowdown it met there. The passages a walker stalled in add up, and all of
+        them stay priced in its plans until it advances `STALL_M` along its route again: a replan cannot send it back
+        into the passage it just left. A walker held for its turn at a narrow passage (`_waiting`) and one at its target
+        start counting afresh (one at its target forgets its passages; one held keeps them); one with no route counts
+        its progress towards its target. Passing a waypoint, a new route and a new target are no reset: the progress is
+        measured on the route the walker followed, so a walker following a moving target stalls as any other. Counts
+        this `compute` as one tick."""
         self._tick += 1
         if self._stall_time <= 0.0:
+            self._progress.clear()
+            self._stuck.clear()
             return set()
-        for aid in [a for a in self._progress if a not in positions]:
+        for aid in [a for a in self._progress if a not in navigate or a not in positions]:
             del self._progress[aid]
+        for aid in [a for a in self._stuck if a not in self._progress]:
+            del self._stuck[aid]
+        ids = [aid for aid in navigate if aid in positions]
+        routed = [aid for aid in ids if aid in self._progress and (entry := self._path_cache.get(aid)) is not None and len(entry[2]) >= 2]
+        advance: dict[int, float] = {}
+        if routed:
+            before = np.array([self._progress[aid][:2] for aid in routed], dtype=np.float64)
+            after = np.array([(positions[aid].x, positions[aid].y) for aid in routed], dtype=np.float64)
+            moved = route_progress([self._path_cache[aid][2] for aid in routed], [self._path_cache[aid][3] for aid in routed], before, after)
+            advance = dict(zip(routed, moved.tolist(), strict=True))
         window = max(1, round(self._stall_time / self._dt))
         out: set[int] = set()
-        for aid, pos in positions.items():
-            anchor = self._progress.get(aid)
-            if anchor is None or math.hypot(pos.x - anchor[0], pos.y - anchor[1]) > STALL_M:
-                self._progress[aid] = (pos.x, pos.y, self._tick)
-            elif self._tick - anchor[2] >= window:
-                self._progress[aid] = (pos.x, pos.y, self._tick)
-                if aid in kept:
-                    out.add(aid)
+        for aid in ids:
+            pos, target = positions[aid], navigate[aid]
+            entry = self._progress.get(aid)
+            left = math.hypot(target.x - pos.x, target.y - pos.y)
+            if entry is None or left <= STALL_M or self._waiting(aid):
+                self._progress[aid] = (pos.x, pos.y, 0.0, 0.0, self._tick)
+                if entry is None or left <= STALL_M:
+                    self._stuck.pop(aid, None)
+                continue
+            step = advance.get(aid)
+            if step is None:
+                step = math.hypot(target.x - entry[0], target.y - entry[1]) - left
+            odometer, anchor, since = entry[2] + step, entry[3], entry[4]
+            if odometer - anchor >= STALL_M:
+                anchor, since = odometer, self._tick
+                self._stuck.pop(aid, None)
+            elif self._tick - since >= window:
+                anchor, since = odometer, self._tick
+                out.add(aid)
+            self._progress[aid] = (pos.x, pos.y, odometer, anchor, since)
+        for aid in sorted(out):
+            pos, target = positions[aid], navigate[aid]
+            here = np.array([pos.x, pos.y], dtype=np.float64)
+            cached = self._path_cache.get(aid)
+            if cached is not None and len(cached[2]) >= 2:
+                stretch = route_ahead(cached[2], cached[3], here, STUCK_AHEAD)
+            else:
+                way = np.array([target.x, target.y], dtype=np.float64) - here
+                stretch = np.vstack([here, here + way * min(1.0, STUCK_AHEAD / max(float(np.hypot(*way)), 1e-9))])
+            cmd = commands.get(aid)
+            speed = float(cmd.desired_velocity) if isinstance(cmd, HighLevelCommand) and cmd.desired_velocity > 0.0 else 1.3
+            passages = self._stuck[aid][0] if aid in self._stuck else []
+            self._stuck[aid] = ([*passages, (stretch, max(STUCK_FACTOR_MIN, speed * self._stall_time / STALL_M))], speed)
         return out
+
+    def _waiting(self, agent_id: int) -> bool:
+        """Whether the agent waits on purpose (held for its turn at a narrow passage): no stall. None does here."""
+        return False
 
     def paths(self, legs: Sequence[tuple[Pose2D, Pose2D]]) -> list[list[Pose2D] | None]:
         """The planned path of each (start, goal) leg between snapped terminals, None where none reaches the goal."""
@@ -438,6 +575,9 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         hand a new agent the path and progress of the agent that had its id in the previous episode."""
         self._path_cache.clear()
         self._cached_results = {}
+        self._progress.clear()
+        self._stuck.clear()
+        self.stall_replans.clear()
         self._blockers.clear()
         self._waited.clear()
         self._robot_since.clear()
