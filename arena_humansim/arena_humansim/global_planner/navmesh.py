@@ -9,7 +9,7 @@ import attrs
 import numpy as np
 
 from arena_humansim.core.agents.types import KINEMATICS, Passage, WallTrailing
-from arena_humansim.utils.mesh import TOL, Mesh, _pt_seg
+from arena_humansim.utils.mesh import TOL, Mesh, SegIndex, _pt_seg
 from arena_humansim.utils.router import VERIFY_EPS, Router
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D, Segments
 from arena_humansim.utils.wall_grid import WallGrid, cast_rays
@@ -195,18 +195,6 @@ def _inside_polygon(points: tuple[tuple[float, float], ...], x: float, y: float)
     return inside
 
 
-def _segs_clearance(pts: np.ndarray, segs: np.ndarray) -> np.ndarray:
-    """Minimum 2D Euclidean distance from each point in `pts` to line segments `segs` (`(M, 4)`)."""
-    if not len(segs):
-        return np.full(len(pts), np.inf, dtype=np.float64)
-    a, b = segs[:, :2], segs[:, 2:]
-    ab = b - a
-    ab_sq = np.maximum((ab * ab).sum(axis=1), 1e-12)
-    t = np.clip(((pts[:, None, :] - a[None, :, :]) * ab[None, :, :]).sum(axis=2) / ab_sq[None, :], 0.0, 1.0)
-    proj = a[None, :, :] + t[..., None] * ab[None, :, :]
-    return np.hypot(pts[:, None, 0] - proj[..., 0], pts[:, None, 1] - proj[..., 1]).min(axis=1)
-
-
 def _clean_poly(polyline: np.ndarray, min_seg: float = 0.8, max_turn: float = 0.15) -> np.ndarray:
     """Drop micro-chord interior vertices (`< min_seg`) at shallow bends (`<= max_turn`) so lateral lane shifts do not fold."""
     if len(polyline) <= 2:
@@ -322,6 +310,7 @@ class NavMeshPlanner(GlobalPlanner):
         self._gives_way: set[tuple[int, int]] = set()
         self._ray_grid: tuple[list, WallGrid] | None = None
         self._guide_grid: tuple[list, WallGrid] | None = None
+        self._guide_index: tuple[WallGrid, SegIndex | None] | None = None
         self._tactile_grid: tuple[np.ndarray, WallGrid] | None = None
         #: the wall ends no other wall meets (`_free_ends`), for the walls they were found on
         self._free: tuple[list, np.ndarray] | None = None
@@ -868,6 +857,15 @@ class NavMeshPlanner(GlobalPlanner):
                 kept = np.array([segs[i] for i in range(m) if c_find(i) in keep_roots], dtype=np.float64).reshape(-1, 4)
                 self._guide_grid = (self._wall_segments, WallGrid(kept))
         return self._guide_grid[1]
+
+    def _guide_clearance(self, pts: np.ndarray, radius: float) -> np.ndarray:
+        """Minimum 2D distance from each point in `pts` to shoreline guide walls within `radius`, `inf` beyond."""
+        grid = self._guide_rays()
+        if self._guide_index is None or self._guide_index[0] is not grid:
+            segs = grid.segments
+            self._guide_index = (grid, SegIndex(segs[:, :2], segs[:, 2:], h=2.0) if len(segs) else None)
+        idx = self._guide_index[1]
+        return np.full(len(pts), np.inf, dtype=np.float64) if idx is None else idx.point_clearance(pts, radius)
 
     def _shape(self, agent_id: int, router: Router, polyline: np.ndarray) -> np.ndarray:
         """The route of an agent that trails walls (`wall_trailing`) or keeps a lane in corridors (`passage`): laid
@@ -1899,7 +1897,7 @@ class NavMeshPlanner(GlobalPlanner):
         all_do = self._guide_cast(all_pts, -all_dirs, LANE_CAST_FAR)
         bounds = np.cumsum([0] + [len(s[1]) for s in sampled]).tolist()
         open_masks = self._clear_open_intersections(sampled, all_dp, all_do, bounds)
-        all_gclr = _segs_clearance(all_pts, self._guide_rays().segments)
+        all_gclr = self._guide_clearance(all_pts, 0.25 * LANE_CORRIDOR_MAX)
 
         tac_mask: np.ndarray | None = None
         if cane_reaches is not None and len(self._tactile_segments):
