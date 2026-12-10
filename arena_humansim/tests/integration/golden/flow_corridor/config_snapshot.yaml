@@ -1,5 +1,5 @@
 # Config snapshot - arena_humansim
-# Generated at: 2026-12-09T16:08:16+0000
+# Generated at: 2026-12-10T22:08:51+0000
 
 seed: 7
 dt: 0.05
@@ -21,5 +21,5 @@ parameters:
   global_planner: dijkstra
   local_planner: sfm
   animation: noop
-  log_dir: /wt/arena_humansim/tests/integration/golden/flow_corridor
+  log_dir: /ws/src/arena_humansim/arena_humansim/tests/integration/golden/flow_corridor
   replay_mode: ''
