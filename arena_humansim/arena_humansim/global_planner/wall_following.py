@@ -334,7 +334,7 @@ def follow_walls(
         for k in range(2):
             clear_los = np.where(s_tac[:, k] >= 0.0, s_tac[:, k] < d[:, 0] - 1e-6, -s_tac[:, k] < d[:, 1] - 1e-6)
             tac_hit[:, k] &= clear_los & (np.abs(s_tac[:, k]) <= reach + 1e-9)
-        tac_near = tac_hit.any(axis=1)
+        tac_near = tac_hit[:, 0] | tac_hit[:, 1]
         both_hit = tac_hit[:-1] & tac_hit[1:]
         tac_change = np.where(both_hit, np.abs(np.diff(s_tac, axis=0)) / gap[:, None], np.inf)
         tac_steady = np.ones((n, 2), dtype=bool)

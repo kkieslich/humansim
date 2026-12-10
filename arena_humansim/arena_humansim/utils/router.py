@@ -5,6 +5,7 @@ import math
 import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, overload
 
 import numba
 import numpy as np
@@ -47,8 +48,8 @@ LANE_SIGHT_STEP = 1.0
 
 Route = tuple[np.ndarray, np.ndarray]
 #: A planning step that hands out searches to run (`Router.plan_batch_steps`): it yields the searches it needs, is sent
-#: their results in that order, and returns its own result
-Steps = Generator[list[Callable[[], object]], list, object]
+#: their results in that order (each search's own type), and returns its own result, `R`
+type Steps[R] = Generator[list[Callable[[], object]], list[Any], R]
 
 
 def _lane_lines(mesh: Mesh, frame: LaneField) -> tuple[np.ndarray, np.ndarray]:
@@ -223,7 +224,7 @@ def _astar_csr(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, xy: np
         ban_from[key // n_edges] = True
     size = 0
     for k in range(len(s_nodes)):
-        n, c = s_nodes[k], s_cost[k]
+        n, c = int(s_nodes[k]), s_cost[k]
         best[n] = c
         parent[n] = -1
         h = hcache[n] = _hypot(xy[n, 0] - gx, xy[n, 1] - gy)
@@ -283,7 +284,7 @@ def _astar_csr(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, xy: np
         pn = pe[n]
         check = nb > 0 and ban_from[pn]
         for j in range(indptr[n], indptr[n + 1]):
-            m = indices[j]
+            m = int(indices[j])
             w = data[j]
             if check:
                 key = pn * n_edges + pe[m]
@@ -433,7 +434,7 @@ def _pool(name: str = "trees") -> ThreadPoolExecutor:
     return _POOLS[name]
 
 
-def run_steps(steps: Steps) -> object:
+def run_steps[R](steps: Steps[R]) -> R:
     """Run a planning step to its end (`Steps`), the searches it hands out at once side by side."""
     try:
         jobs = next(steps)
@@ -451,7 +452,11 @@ def _run_jobs(jobs: list[Callable[[], object]]) -> list:
     return [job() for job in jobs]
 
 
-def together(*steps: Steps) -> Steps:
+@overload
+def together[A, B](a: Steps[A], b: Steps[B], /) -> Steps[tuple[A, B]]: ...
+@overload
+def together[R](*steps: Steps[R]) -> Steps[tuple[R, ...]]: ...
+def together(*steps: Steps[Any]) -> Steps[tuple[Any, ...]]:
     """Planning steps run side by side: each one advanced in turn to the searches it needs, all of those handed out at
     once; returns their results in order. What a step does between its searches happens in the same order as without."""
     out: list = [None] * len(steps)
@@ -471,7 +476,7 @@ def together(*steps: Steps) -> Steps:
                 out[i] = stop.value
             k += len(jobs)
         live = ahead
-    return out
+    return tuple(out)
 
 
 _WARM = False
@@ -1231,14 +1236,14 @@ class Router:
 
     def plan_batch(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> list[Route | None]:
         """`plan(start, goal, try_line_of_sight, avoid)` for each of `asks`, the same routes (`plan_batch_steps`)."""
-        return run_steps(self.plan_batch_steps(asks))  # type: ignore[return-value]
+        return run_steps(self.plan_batch_steps(asks))
 
-    def plan_avoiding_steps(self, asks: list[tuple[np.ndarray, np.ndarray, dict[int, float]]]) -> Steps:
+    def plan_avoiding_steps(self, asks: list[tuple[np.ndarray, np.ndarray, dict[int, float]]]) -> Steps[list[Route | None]]:
         """`plan(start, goal, try_line_of_sight=False, avoid=avoid)` for each (start, goal, avoid) of `asks`, as a
         planning step (`plan_batch_steps`): each such search with its own prices searches the whole map."""
         return self.plan_batch_steps([(start, goal, False, avoid) for start, goal, avoid in asks])
 
-    def plan_batch_steps(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> Steps:
+    def plan_batch_steps(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> Steps[list[Route | None]]:
         """`plan(start, goal, try_line_of_sight, avoid)` for each of `asks`, the same routes. Each request first finds
         its terminals and first path (from a cached tree, a short search or, with prices, none yet) in turn, as only
         that touches the router's state (the trees); then the requests search and funnel side by side
@@ -1254,7 +1259,7 @@ class Router:
             out[job[0]] = route
         return out
 
-    def speculate_steps(self, starts: np.ndarray, goal: np.ndarray) -> Steps:
+    def speculate_steps(self, starts: np.ndarray, goal: np.ndarray) -> Steps[None]:
         """The searches `plan_many_steps(starts, goal)` would hand out for starts whose channel it cannot funnel, run
         ahead for starts that likely need them (walkers that found no route at another clearance or a tick before): a
         planning step that returns nothing. It changes no state but the record of requests without a route (`_no_route`),
@@ -1348,9 +1353,9 @@ class Router:
 
     def plan_many(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> list[Route | None]:
         """Routes from each start to `goal` (`plan_many_steps`)."""
-        return run_steps(self.plan_many_steps(starts, goal, verify))  # type: ignore[return-value]
+        return run_steps(self.plan_many_steps(starts, goal, verify))
 
-    def plan_many_steps(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> Steps:
+    def plan_many_steps(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> Steps[list[Route | None]]:
         """Routes from each start to `goal`. Without `verify` the funnelled routes are not checked against the walls (nor
         repaired where they cut a corner closer than the radius) and a start in sight of the goal is not looked for
         first: routes only priced, by length, not walked. A planning step (`Steps`): the starts its tree does not serve
