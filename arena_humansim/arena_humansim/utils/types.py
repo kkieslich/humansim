@@ -415,6 +415,7 @@ class AgentLifetime:
     source_name: str = ""  # which source spawned this agent ("" if explicit)
     source_seq: int = 0
     spawn_tick: int = 0  # tick when agent was created
+    arrival_tick: int = 0  # tick it arrived at its source; it waited outside the source area until spawn_tick
     max_lifetime_s: float = -1  # -1 = no TTL
     target_sink_name: str = ""  # "" = no sink target
     pending_despawn: bool = False  # True if reached sink but in interaction

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
@@ -228,6 +230,22 @@ class SegIndex:
             np.minimum.at(out, q, _pt_seg(pts[q], self.A[j], self.B[j])[0])
         return out
 
+    def nearest_points(self, pts: np.ndarray, r: float) -> tuple[np.ndarray, np.ndarray]:
+        """Distance to and closest point on the nearest wall for each point, (inf, nan) where no wall is within r."""
+        dist = np.full(len(pts), np.inf)
+        near = np.full((len(pts), 2), np.nan)
+        q, j = self.pairs(pts - r, pts + r)
+        if not len(q):
+            return dist, near
+        d, t = _pt_seg(pts[q], self.A[j], self.B[j])
+        best = np.lexsort((d, q))
+        first = best[np.r_[True, q[best][1:] != q[best][:-1]]]
+        hit = d[first] <= r
+        qi, k = q[first][hit], first[hit]
+        dist[qi] = d[k]
+        near[qi] = self.A[j[k]] + t[k][:, None] * (self.B[j[k]] - self.A[j[k]])
+        return dist, near
+
 
 def _pt_seg(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     d = b - a
@@ -278,6 +296,9 @@ class Mesh:
         self._widths()
         self.index = SegIndex(self.P[con_edges[:, 0]], self.P[con_edges[:, 1]])
         self._vertices: cKDTree | None = None
+        #: lane-line crossing points of the free edges per corridor frame (`router._lane_lines`), then their lane offsets
+        #: (`router._lane_line_offsets`)
+        self.lane_lines: dict[int, tuple[Any, ...]] = {}
         tri.find_simplex(self.P[:1])
 
     @classmethod

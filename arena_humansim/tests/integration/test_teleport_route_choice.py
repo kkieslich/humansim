@@ -291,17 +291,17 @@ def test_a_walker_that_cannot_walk_to_the_stair_half_it_chose_chooses_again(mana
     mgr = _manager(manager_factory, "unroutable_leg", True, _pair()[:1])
     planner = mgr._global_planner
     point = mgr._zones._inner(mgr._zones.zones["st_a"])
-    plan_group = planner._plan_group
+    plan_group = planner._plan_group_steps
 
-    def no_walked_route_to_the_half(router, group, base=None):  # noqa: ANN001, ANN202 - wraps NavMeshPlanner._plan_group
-        plans = plan_group(router, group, base)
+    def no_walked_route_to_the_half(router, group, base=None):  # noqa: ANN001, ANN202 - wraps NavMeshPlanner._plan_group_steps
+        plans = yield from plan_group(router, group, base)
         if not planner._pricing:
             for aid, _, target in group:
                 if math.dist((target.x, target.y), (point.x, point.y)) < 1e-2:
                     plans.pop(aid, None)
         return plans
 
-    planner._plan_group = no_walked_route_to_the_half
+    planner._plan_group_steps = no_walked_route_to_the_half
     noted: list[tuple] = []
     note = planner._note_unroutable
 
@@ -326,17 +326,17 @@ def _fail_legs_to(mgr: AgentManager, half: str, where: Callable[[float, float], 
     """Make the walked (verified) route to `half` fail from where `where` holds; the priced one stays."""
     planner = mgr._global_planner
     point = mgr._zones._inner(mgr._zones.zones[half])
-    plan_group = planner._plan_group
+    plan_group = planner._plan_group_steps
 
-    def failing(router, group, base=None):  # noqa: ANN001, ANN202 - wraps NavMeshPlanner._plan_group
-        plans = plan_group(router, group, base)
+    def failing(router, group, base=None):  # noqa: ANN001, ANN202 - wraps NavMeshPlanner._plan_group_steps
+        plans = yield from plan_group(router, group, base)
         if not planner._pricing:
             for aid, pos, target in group:
                 if math.dist((target.x, target.y), (point.x, point.y)) < 1e-2 and where(pos.x, pos.y):
                     plans.pop(aid, None)
         return plans
 
-    planner._plan_group = failing
+    planner._plan_group_steps = failing
 
 
 def test_a_struck_stair_half_comes_back_once_the_walker_moved_away(manager_factory: Callable[..., AgentManager]) -> None:

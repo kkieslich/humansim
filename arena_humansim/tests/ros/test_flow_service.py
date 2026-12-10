@@ -192,9 +192,13 @@ def test_set_flow_rejects_invalid_max_source_and_keeps_previous(system: RosTestS
 
 def test_set_flow_installs_max_source(system: RosTestSystem) -> None:
     system.call(ResetSimulation, "reset", make_reset_request())
-    src = _source("src_max", 0.0, 0.0, rate=0.0, max_concurrent=3)
+    # room for all three bodies at once: a 0.5 m disc fits three 0.3 m bodies only packed edge to edge, so one of them
+    # would wait in the backlog
+
+    src = _source("src_max", 0.0, 0.0, rate=0.0, shape_radius=1.5, max_concurrent=3)
     src.rate_profile.clear()
     src.type = SourceConfig.MAX
     assert system.call(SetFlow, "set_flow", _set_flow_request(sources=[src], sinks=[])).success is True
     system.manager.tick()
     assert len(system.manager._last_spawned_ids) == 3
+    assert system.manager._spawn_scheduler.waiting == 0

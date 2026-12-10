@@ -1,5 +1,5 @@
 """Lane and hold commands of the planner on the locomotion extension (`LocomotionExtension.set_passage`): a held row
-stops at its hold point, rolls back behind it when told to, makes no stall recovery there, and a row in a lane is
+stops at its hold point, rolls back behind it when told to, and a row in a lane is
 flagged for the planner that owns its heading."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import pytest
 
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import SampledLocomotion
-from arena_humansim.core.locomotion import MODE_NORMAL, REVERSE_SPEED, LocomotionExtension
+from arena_humansim.core.locomotion import REVERSE_SPEED, LocomotionExtension
 from arena_humansim.core.pool import AgentPool
 from arena_humansim.global_planner import PassageCommand
 from arena_humansim.utils.types import Pose2D
@@ -92,25 +92,6 @@ def test_a_row_told_to_roll_back_does_so_until_it_is_behind_its_hold_point(agent
     ext_standing.set_passage(standing, {1: PassageCommand(hold=(0.4, 0.0, 1.0, 0.0))})
     assert _drive(standing, ext_standing, 60) == [0.0] * 60
     assert standing.pos[0, 0] == 1.0
-
-
-def test_a_held_row_makes_no_stall_recovery(agent_factory: Callable[..., BaseAgent]) -> None:
-    def stalled(hold: bool) -> int:
-        pool, ext = _pool(_chair(agent_factory, 1, recovery_stall_after_s=0.5, recovery_reverse_m=0.3))
-        pool.set_goals({1: Pose2D(x=10.0, y=0.0)})
-        pool.desired_vel[0] = 0.9
-        if hold:
-            ext.set_passage(pool, {1: PassageCommand(hold=(0.0, 0.0, 1.0, 0.0))})
-        heading = np.ones(1, dtype=np.bool_)
-        modes = set()
-        for _ in range(60):
-            pool.vel[0] = (0.0, 0.0)
-            ext.constrain(pool, DT, heading)
-            modes.add(int(ext.mode[0]))
-        return len(modes - {MODE_NORMAL})
-
-    assert stalled(hold=False) > 0
-    assert stalled(hold=True) == 0
 
 
 def test_a_lane_command_flags_the_row_until_the_next_call(agent_factory: Callable[..., BaseAgent]) -> None:

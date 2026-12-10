@@ -31,7 +31,7 @@ Per run, read from the pool after every tick until the subject is within 0.5 m o
 - `path_efficiency` - straight legs through the scene's waypoints, less the 0.5 m goal radius, over the travelled length, capped at 1. `0` when failed.
 - `min_clearance_m` - smallest surface distance to any other agent, over both capsule disks. Negative means overlap.
 - `max_wall_penetration_m` - how far a subject disk center came closer to a wall than `agent_radius`.
-- `recovery_events` - times the subject's locomotion mode left normal.
+- `stall_replans` - times the global planner planned the subject anew round the passage it was stuck in.
 
 Per scene and subject type the harness reports the success rate, the median of each metric over the 10 seeds, the worst clearance and the worst wall penetration.
 

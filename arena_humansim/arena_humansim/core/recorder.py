@@ -19,6 +19,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.serialization import serialize_message
 from rosbag2_py import ConverterOptions, SequentialWriter, StorageOptions, TopicMetadata
 from rosgraph_msgs.msg import Clock
+from std_msgs.msg import String as StringMsg
 
 _GUARDED = ("agent_states", "world_geometry")
 _FAST_PERIOD_S = 1.0
@@ -77,6 +78,7 @@ class BagRecorder:
             ("interactions", "arena_humansim_msgs/msg/InteractionFrame", InteractionFrameMsg, latched),
             ("world_geometry", "arena_humansim_msgs/msg/WorldGeometry", WorldGeometryMsg, latched),
             ("/clock", "rosgraph_msgs/msg/Clock", Clock, QoSProfile(depth=10)),
+            ("spawn_backlog", "std_msgs/msg/String", StringMsg, QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
         ]
         self._subs = []
         self._resolved: dict[str, str] = {}
@@ -88,6 +90,7 @@ class BagRecorder:
             self._subs.append(sub)
 
         self._closed = False
+        self._clock_ns = 0
         self._first_policies: dict[int, str] | None = None
         self._first_frame: tuple[list[int], list[int]] | None = None
         self._policies: list[str] | None = None
@@ -169,11 +172,14 @@ class BagRecorder:
         self._first_policies = {int(a): policies[p] if 0 <= p < len(policies) else "" for a, p in zip(ids, pidx, strict=True)}
         self._write_manifest()
 
-    def _write(self, topic_name: str, msg: AgentFrameMsg | AgentMetaMsg | AgentGesturesMsg | InteractionFrameMsg | WorldGeometryMsg | Clock) -> None:
+    def _write(self, topic_name: str, msg: AgentFrameMsg | AgentMetaMsg | AgentGesturesMsg | InteractionFrameMsg | WorldGeometryMsg | Clock | StringMsg) -> None:
         if self._closed:
             return
         if isinstance(msg, Clock):
             t = msg.clock.sec * 1_000_000_000 + msg.clock.nanosec
+            self._clock_ns = t
+        elif isinstance(msg, StringMsg):
+            t = self._clock_ns  # a headerless state (spawn_backlog) is stamped with the last clock; it carries its sim time
         else:
             t = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
             if isinstance(msg, AgentFrameMsg | AgentMetaMsg):

@@ -10,7 +10,7 @@ import pytest
 from arena_humansim.core import interaction_classes
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import SampledLocomotion
-from arena_humansim.core.locomotion import COOLDOWN_S, MIN_SPEED_FACTOR, MODE_NORMAL, MODE_REVERSE, MODE_ROTATE, REVERSE_SPEED, LocomotionExtension
+from arena_humansim.core.locomotion import MIN_SPEED_FACTOR, LocomotionExtension
 from arena_humansim.core.pool import AgentPool
 
 DT = 0.01
@@ -188,126 +188,30 @@ def test_holonomic_active_rows_keep_their_velocity_under_constrain(agent_factory
     assert pool.theta[0] == 0.0
 
 
-def _stalled(pool: AgentPool, ext: LocomotionExtension, seconds: float, provides_heading: np.ndarray | None = None) -> None:
-    for _ in range(int(round(seconds / DT))):
+def test_an_along_heading_row_whose_way_turns_back_pivots_on_the_spot_and_never_drives_backwards(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A wheelchair planned anew round what blocks it turns onto its new way as it drives: where the way leads behind it, it
+    pivots on the spot at its pivot rate and only drives once it faces forward along it, never backwards or sideways (no
+    recovery manoeuvre of its own)."""
+    pool, ext = _pool()
+    pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1, footprint_length=1.1), agent_radius=0.325, pivot_angular_velocity=1.0, min_turning_radius=2.0))
+    pool.theta[0] = 0.0
+    pool.goal_pos[0] = (-5.0, 0.5)
+    pool.has_goal[0] = True
+    pool.desired_vel[0] = 1.0
+    turned = []
+    for _ in range(round(5.0 / DT)):
         ext.restore(pool)
-        pool.vel[0] = (0.0, 0.0)
-        ext.constrain(pool, DT, provides_heading if provides_heading is not None else _no_heading(pool))
-
-
-def test_recovery_rotates_toward_the_goal_then_reverses_on_a_second_stall(agent_factory: Callable[..., BaseAgent]) -> None:
-    pool, ext = _pool()
-    pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1, recovery_stall_after_s=0.5, recovery_reverse_m=0.3), pivot_angular_velocity=2.0))
-    pool.goal_pos[0] = (5.0, 0.0)
-    pool.has_goal[0] = True
-    pool.desired_vel[0] = 1.0
-    pool.theta[0] = math.pi
-
-    _stalled(pool, ext, 0.49)
-    assert ext.mode[0] == MODE_NORMAL
-    _stalled(pool, ext, 0.02)
-    assert ext.mode[0] == MODE_ROTATE
-    ext.restore(pool)
-    pool.vel[0] = (1.0, 0.0)
-    ext.constrain(pool, DT, np.array([True]))
-    assert pool.vel[0].tolist() == [0.0, 0.0]
-    assert math.pi - 4.0 * 2.0 * DT <= abs(pool.theta[0]) < math.pi
-
-    _stalled(pool, ext, 1.6, provides_heading=np.array([True]))
-    assert ext.mode[0] == MODE_NORMAL
-    assert abs(pool.theta[0]) < 0.15
-    assert 0.0 < ext.cooldown[0] <= COOLDOWN_S
-
-    _stalled(pool, ext, 0.55)
-    assert ext.mode[0] == MODE_REVERSE
-    ext.restore(pool)
-    pool.vel[0] = (1.0, 0.0)
-    ext.constrain(pool, DT, _no_heading(pool))
-    f = np.array([math.cos(pool.theta[0]), math.sin(pool.theta[0])])
-    assert pool.vel[0] == pytest.approx(-REVERSE_SPEED * f)
-    _stalled(pool, ext, 0.3 / REVERSE_SPEED)
-    assert ext.mode[0] in (MODE_ROTATE, MODE_NORMAL)
-    assert ext.reversed_m[0] == 0.0
-
-
-def _fought(pool: AgentPool, ext: LocomotionExtension, pivot: float) -> None:
-    """One tick of a heading planner that turns a recovering row at full rate away from where recovery turns it."""
-    ext.restore(pool)
-    if ext.mode[0] == MODE_ROTATE:
-        bearing = math.atan2(pool.goal_pos[0, 1] - pool.pos[0, 1], pool.goal_pos[0, 0] - pool.pos[0, 0])
-        err = math.atan2(math.sin(bearing - pool.theta[0]), math.cos(bearing - pool.theta[0]))
-        pool.theta[0] -= math.copysign(pivot * DT, err)
-    elif ext.mode[0] == MODE_REVERSE:
-        pool.theta[0] += pivot * DT
-    pool.vel[0] = (0.0, 0.0)
-    ext.constrain(pool, DT, np.array([True]))
-
-
-def test_recovery_owns_the_heading_against_a_planner_turning_the_other_way(agent_factory: Callable[..., BaseAgent]) -> None:
-    pivot = 2.0
-    pool, ext = _pool()
-    pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1, recovery_stall_after_s=0.5, recovery_reverse_m=0.3), pivot_angular_velocity=pivot))
-    pool.goal_pos[0] = (5.0, 0.0)
-    pool.has_goal[0] = True
-    pool.desired_vel[0] = 1.0
-    pool.theta[0] = 3.0
-
-    while ext.mode[0] == MODE_NORMAL:
-        _fought(pool, ext, pivot)
-    assert ext.mode[0] == MODE_ROTATE
-    ticks = 0
-    while ext.mode[0] == MODE_ROTATE and ticks < 1000:
-        _fought(pool, ext, pivot)
-        ticks += 1
-    assert ext.mode[0] == MODE_NORMAL
-    assert ticks * DT <= math.pi / pivot + 0.1
-    assert abs(pool.theta[0]) < 0.15
-
-    while ext.mode[0] == MODE_NORMAL:
-        _fought(pool, ext, pivot)
-    assert ext.mode[0] == MODE_REVERSE
-    held = float(pool.theta[0])
-    ticks = 0
-    while ext.mode[0] == MODE_REVERSE:
-        assert pool.vel[0] == pytest.approx((-REVERSE_SPEED * math.cos(held), -REVERSE_SPEED * math.sin(held)))
-        _fought(pool, ext, pivot)
-        ticks += 1
-        assert ext.mode[0] != MODE_REVERSE or pool.theta[0] == held
-    assert ticks == pytest.approx(0.3 / REVERSE_SPEED / DT, abs=1)
-
-
-def test_recovery_resets_when_the_goal_distance_improves_or_the_goal_changes(agent_factory: Callable[..., BaseAgent]) -> None:
-    pool, ext = _pool()
-    pool.add_agent(_agent(agent_factory, 1, _loc(recovery_stall_after_s=0.5)))
-    pool.goal_pos[0] = (5.0, 0.0)
-    pool.has_goal[0] = True
-    pool.desired_vel[0] = 1.0
-    _stalled(pool, ext, 0.4)
-    pool.pos[0] = (0.1, 0.0)
-    _stalled(pool, ext, 0.4)
-    assert ext.mode[0] == MODE_NORMAL
-    assert ext.stall_timer[0] == pytest.approx(0.4, abs=DT)
-    pool.goal_pos[0] = (-5.0, 0.0)
-    _stalled(pool, ext, 0.3)
-    assert ext.stall_timer[0] == pytest.approx(0.3, abs=DT)
-    pool.has_goal[0] = False
-    _stalled(pool, ext, 1.0)
-    assert ext.mode[0] == MODE_NORMAL
-    assert ext.stall_timer[0] == 0.0
-
-
-def test_recovery_ignores_near_goals_and_parked_rows(agent_factory: Callable[..., BaseAgent]) -> None:
-    pool, ext = _pool()
-    pool.add_agent(_agent(agent_factory, 1, _loc(recovery_stall_after_s=0.5)))
-    pool.goal_pos[0] = (0.1, 0.0)
-    pool.has_goal[0] = True
-    pool.desired_vel[0] = 1.0
-    _stalled(pool, ext, 1.0)
-    assert ext.mode[0] == MODE_NORMAL
-    pool.goal_pos[0] = (5.0, 0.0)
-    pool.desired_vel[0] = 0.0
-    _stalled(pool, ext, 1.0)
-    assert ext.mode[0] == MODE_NORMAL
+        pool.vel[0] = (-1.0, 0.1)
+        ext.constrain(pool, DT, _no_heading(pool))
+        heading = np.array([math.cos(pool.theta[0]), math.sin(pool.theta[0])])
+        v = pool.vel[0]
+        assert float(v @ heading) >= 0.0
+        assert abs(float(v[0] * heading[1] - v[1] * heading[0])) < 1e-12
+        turned.append(pool.theta[0])
+    steps = np.abs(np.diff(turned))
+    assert steps.max() <= 1.0 * DT + 1e-12
+    assert math.cos(pool.theta[0] - math.atan2(0.1, -1.0)) > 0.999
+    assert np.hypot(*pool.vel[0]) > 0.9
 
 
 def test_overlay_adds_lateral_sway_to_holonomic_rows_only(agent_factory: Callable[..., BaseAgent]) -> None:
@@ -319,31 +223,29 @@ def test_overlay_adds_lateral_sway_to_holonomic_rows_only(agent_factory: Callabl
     pool.theta[:4] = 0.0
     pool.vel[:4] = (1.0, 0.0)
     ext.phase[:4] = math.pi / 2 - TWO_PI * DT
-    ext.mode[3] = MODE_ROTATE
     ext.overlay(pool, DT)
     assert pool.vel[0] == pytest.approx((1.0, 0.1))
     assert pool.vel[1].tolist() == [1.0, 0.0]
     assert pool.vel[2].tolist() == [1.0, 0.0]
-    assert pool.vel[3].tolist() == [1.0, 0.0]
-    assert ext.overlay_stored[:4].tolist() == [True, False, False, False]
+    assert pool.vel[3] == pytest.approx((1.2, 0.1))
+    assert ext.overlay_stored[:4].tolist() == [True, False, False, True]
 
 
-def test_heading_owned_mask_covers_along_heading_and_recovering_rows(agent_factory: Callable[..., BaseAgent]) -> None:
+def test_heading_owned_mask_covers_along_heading_rows(agent_factory: Callable[..., BaseAgent]) -> None:
     pool, ext = _pool()
     pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1)))
     pool.add_agent(_agent(agent_factory, 2, _loc()))
     pool.add_agent(_agent(agent_factory, 3, _loc()))
     pool.add_agent(_agent(agent_factory, 4))
     pool.add_agent(_agent(agent_factory, 5, SampledLocomotion(active=False, kinematics=1)))
-    ext.mode[2] = MODE_REVERSE
-    assert ext.heading_owned_mask(pool.n).tolist() == [True, False, True, False, False]
+    assert ext.heading_owned_mask(pool.n).tolist() == [True, False, False, False, False]
 
 
 def test_inactive_rows_are_untouched_bit_for_bit(agent_factory: Callable[..., BaseAgent]) -> None:
     pool, ext = _pool()
-    pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1, speed_profile=((0.2, 0.0),), recovery_stall_after_s=0.1)))
+    pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1, speed_profile=((0.2, 0.0),))))
     pool.add_agent(_agent(agent_factory, 2))
-    pool.add_agent(_agent(agent_factory, 3, SampledLocomotion(active=False, kinematics=1, speed_profile=((0.2, 0.0),), lateral_profile=((0.1, 0.0),), recovery_stall_after_s=0.1)))
+    pool.add_agent(_agent(agent_factory, 3, SampledLocomotion(active=False, kinematics=1, speed_profile=((0.2, 0.0),), lateral_profile=((0.1, 0.0),))))
     pool.vel[:3] = (0.7, 0.3)
     pool.theta[:3] = 0.1
     pool.pos[:3] = (0.0, 0.0)
@@ -404,7 +306,7 @@ def test_extension_rows_follow_swap_remove_and_grow(agent_factory: Callable[...,
     pool, ext = _pool(capacity=2)
     pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1, footprint_length=1.0)))
     pool.add_agent(_agent(agent_factory, 2))
-    pool.add_agent(_agent(agent_factory, 3, _loc(speed_profile=((0.2, 0.5),), recovery_stall_after_s=2.0)))
+    pool.add_agent(_agent(agent_factory, 3, _loc(speed_profile=((0.2, 0.5),))))
     assert pool.capacity >= 3
     assert ext.active.shape[0] == pool.capacity
     assert ext.speed_amp.shape == (pool.capacity, 3)
@@ -426,7 +328,6 @@ def test_extension_rows_follow_swap_remove_and_grow(agent_factory: Callable[...,
     assert pool.vel[0] == pytest.approx((1.0, 0.0), abs=1e-12)
     assert ext.speed_amp[0].tolist() == [0.2, 0.0, 0.0]
     assert ext.speed_phase[0].tolist() == [0.5, 0.0, 0.0]
-    assert ext.stall_after[0] == 2.0
     assert ext.kinematics[0] == 0
 
 
@@ -450,30 +351,3 @@ def test_warped_speed_and_sway_profiles_average_to_zero_over_a_cycle(agent_facto
     assert np.abs(factors.mean(axis=0) - 1.0).max() < 2e-3
     assert np.abs(sways.mean(axis=0)).max() < 2e-3
     assert np.ptp(factors[:, 0]) > 0.15 and np.ptp(sways[:, 0]) > 0.06
-
-
-def test_progress_after_a_reverse_counts_from_where_the_reverse_left_the_row(agent_factory: Callable[..., BaseAgent]) -> None:
-    """A row that backed off and then rolls forward again makes progress: it must not count as stalled against its best
-    distance from before the reverse (which made it reverse every RESTALL_AFTER_S while walkers blocked it: a loop)."""
-    pool, ext = _pool()
-    pool.add_agent(_agent(agent_factory, 1, _loc(kinematics=1, recovery_stall_after_s=0.5, recovery_reverse_m=0.3), pivot_angular_velocity=2.0))
-    pool.goal_pos[0] = (5.0, 0.0)
-    pool.has_goal[0] = True
-    pool.desired_vel[0] = 1.0
-    pool.theta[0] = 0.0
-
-    _stalled(pool, ext, 0.55)
-    _stalled(pool, ext, 2 * DT)
-    assert ext.mode[0] == MODE_NORMAL and ext.cooldown[0] > 0.0
-    _stalled(pool, ext, 0.55)
-    assert ext.mode[0] == MODE_REVERSE
-    pool.pos[0] = (-0.3, 0.0)
-    _stalled(pool, ext, 0.3 / REVERSE_SPEED + 2 * DT)
-    assert ext.mode[0] == MODE_NORMAL and ext.cooldown[0] > 0.0
-
-    pool.pos[0] = (-0.2, 0.0)
-    _stalled(pool, ext, 0.45)
-    assert ext.mode[0] == MODE_NORMAL
-    assert ext.stall_timer[0] == pytest.approx(0.45, abs=2 * DT)
-    _stalled(pool, ext, 0.1)
-    assert ext.mode[0] == MODE_REVERSE

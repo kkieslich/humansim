@@ -15,7 +15,6 @@ import numba
 import numpy as np
 from arena_humansim.core.agent_manager import AgentManager
 from arena_humansim.core.agents import sample_agent_type
-from arena_humansim.core.locomotion import MODE_NORMAL
 from arena_humansim.core.pool import KIND_HUMAN, AgentPool
 from arena_humansim.utils.rng import RNG
 from arena_humansim.utils.scenario import AgentConfig, ScenarioConfig, load_scenario
@@ -39,7 +38,7 @@ METRICS = (
     "min_clearance_worst_m",
     "max_wall_penetration_m",
     "max_wall_penetration_worst_m",
-    "recovery_events",
+    "stall_replans",
 )
 JSON_BEGIN = "=== wheelchair baseline json begin ==="
 JSON_END = "=== wheelchair baseline json end ==="
@@ -54,7 +53,7 @@ class RunMetrics:
     path_efficiency: float
     min_clearance_m: float | None
     max_wall_penetration_m: float
-    recovery_events: int
+    stall_replans: int
 
 
 def scene_path(scene: str) -> Path:
@@ -119,12 +118,10 @@ def run(scene: str, subject_type: str, seed: int, each_tick: Callable[[AgentMana
             mgr.tick()
         pool = mgr._pool
         prev = np.array(legs[0], dtype=np.float64)
-        prev_mode = MODE_NORMAL
         travelled = 0.0
         stuck_ticks = 0
         clearance = math.inf
         penetration = 0.0
-        recoveries = 0
         reached_ticks = 0
         planner = ""
         for tick in range(1, budget_ticks + 1):
@@ -143,10 +140,6 @@ def run(scene: str, subject_type: str, seed: int, each_tick: Callable[[AgentMana
                 clearance = min(clearance, float((gaps - pool.agent_radius[i] - pool.agent_radius[others]).min()))
             penetration = max(penetration, float(pool.agent_radius[i]) - wall_distance(own, walls))
 
-            mode = int(mgr._locomotion.mode[i])
-            recoveries += int(prev_mode == MODE_NORMAL and mode != MODE_NORMAL)
-            prev_mode = mode
-
             if each_tick is not None:
                 each_tick(mgr)
             index = mgr._agents[SUBJECT_ID].movement.index
@@ -156,6 +149,7 @@ def run(scene: str, subject_type: str, seed: int, each_tick: Callable[[AgentMana
                 break
             if goal_dist > GOAL_RADIUS_M and step / dt < STUCK_SPEED:
                 stuck_ticks += 1
+        replans = mgr._global_planner.stall_replans.get(SUBJECT_ID, 0)
     finally:
         mgr.destroy_node()
 
@@ -168,7 +162,7 @@ def run(scene: str, subject_type: str, seed: int, each_tick: Callable[[AgentMana
         path_efficiency=min(1.0, reference / travelled) if success else 0.0,
         min_clearance_m=clearance if math.isfinite(clearance) else None,
         max_wall_penetration_m=penetration,
-        recovery_events=recoveries,
+        stall_replans=replans,
     )
 
 
@@ -183,7 +177,7 @@ def aggregate(runs: list[RunMetrics]) -> dict[str, float | None]:
         "min_clearance_worst_m": min(clearances) if clearances else None,
         "max_wall_penetration_m": statistics.median(r.max_wall_penetration_m for r in runs),
         "max_wall_penetration_worst_m": max(r.max_wall_penetration_m for r in runs),
-        "recovery_events": statistics.median(r.recovery_events for r in runs),
+        "stall_replans": statistics.median(r.stall_replans for r in runs),
     }
 
 

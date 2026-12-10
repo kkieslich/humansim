@@ -32,7 +32,7 @@
         "min_clearance_worst_m": null,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       },
       "adult": {
         "success_rate": 1.0,
@@ -43,7 +43,7 @@
         "min_clearance_worst_m": null,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       }
     },
     "corridor_head_on_adult": {
@@ -56,7 +56,7 @@
         "min_clearance_worst_m": -5.551115123125783e-17,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       },
       "adult": {
         "success_rate": 1.0,
@@ -67,7 +67,7 @@
         "min_clearance_worst_m": -5.551115123125783e-17,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       }
     },
     "corridor_head_on_robot": {
@@ -80,7 +80,7 @@
         "min_clearance_worst_m": -2.220446049250313e-16,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       },
       "adult": {
         "success_rate": 1.0,
@@ -91,7 +91,7 @@
         "min_clearance_worst_m": -5.551115123125783e-17,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       }
     },
     "crowd_crossing": {
@@ -104,7 +104,7 @@
         "min_clearance_worst_m": -1.6653345369377348e-16,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       },
       "adult": {
         "success_rate": 1.0,
@@ -115,7 +115,7 @@
         "min_clearance_worst_m": -0.0024390095709357906,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       }
     },
     "corridor_u_turn": {
@@ -128,7 +128,7 @@
         "min_clearance_worst_m": null,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       },
       "adult": {
         "success_rate": 1.0,
@@ -139,7 +139,7 @@
         "min_clearance_worst_m": null,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       }
     },
     "robot_parked": {
@@ -152,7 +152,7 @@
         "min_clearance_worst_m": 0.06887940985941032,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       },
       "adult": {
         "success_rate": 1.0,
@@ -163,7 +163,7 @@
         "min_clearance_worst_m": 0.0093154005360912,
         "max_wall_penetration_m": 0.0,
         "max_wall_penetration_worst_m": 0.0,
-        "recovery_events": 0.0
+        "stall_replans": 0.0
       }
     }
   }

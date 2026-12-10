@@ -569,7 +569,7 @@ def _structure_perception_dist(val: object, _: type) -> PerceptionDist:
 converter.register_structure_hook(PerceptionDist, _structure_perception_dist)
 
 
-_LOCOMOTION_KEYS = ("kinematics", "cadence", "phase_warp", "speed_profile", "lateral_profile", "footprint_length", "recovery")
+_LOCOMOTION_KEYS = ("kinematics", "cadence", "phase_warp", "speed_profile", "lateral_profile", "footprint_length")
 _CADENCE_KEYS = ("base", "per_speed", "min", "max")
 
 
@@ -611,11 +611,6 @@ def _structure_locomotion_dist(val: object, _: type) -> LocomotionDist:
     lateral = _sub_block(d, "lateral_profile", ("harmonics",))
     if "harmonics" in lateral:
         flat["lateral_profile"] = lateral["harmonics"]
-    recovery = _sub_block(d, "recovery", ("stall_after_s", "reverse_m"))
-    if "stall_after_s" in recovery:
-        flat["recovery_stall_after_s"] = recovery["stall_after_s"]
-    if "reverse_m" in recovery:
-        flat["recovery_reverse_m"] = recovery["reverse_m"]
     return LocomotionDist(**flat)
 
 

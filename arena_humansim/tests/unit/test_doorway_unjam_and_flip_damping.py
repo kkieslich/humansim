@@ -9,7 +9,7 @@ import attrs
 import numpy as np
 from arena_humansim.core.agent_manager import AgentManager
 from arena_humansim.core.agents.base import BaseAgent
-from arena_humansim.global_planner import LANE_OFFSET_M
+from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import LANE_WALL_GAP, TURN_STUCK_S, NavMeshPlanner
 from arena_humansim.utils.scenario import ScenarioConfig
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
@@ -24,7 +24,7 @@ def _door_planner(width: float, room_half_x: float = 10.0) -> NavMeshPlanner:
         comfort_radius=0.6,
         clearance_margin=0.25,
         lane_side="left",
-        lane_offset=LANE_OFFSET_M,
+        lane_weight=LANE_WEIGHT,
     )
     planner.set_walls(walls)
     planner.set_timing(0.05, 8.0)

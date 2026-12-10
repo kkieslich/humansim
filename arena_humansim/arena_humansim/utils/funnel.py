@@ -109,6 +109,25 @@ def funnel(s: np.ndarray, g: np.ndarray, sides: list[int], ids: list[int], xs: l
     return path
 
 
+def _binding(corners: list[Corner | Link]) -> list[Corner | Link]:
+    """`corners` without the point corners (rho 0: passage ends a lane moved) that do not bind: one the path would turn
+    back through (more than a right angle), or one on or inside a neighbouring corner's disc (the path wraps that disc
+    anyway; a point on it only adds a leg of no length). A lane's ends on consecutive passages of a fan
+    can lie out of order along the way; the taut path through the lane passes them without stepping back."""
+    pts = list(corners)
+    i = 1
+    while i < len(pts) - 1:
+        a, c, b = pts[i - 1], pts[i], pts[i + 1]
+        ux, uy, vx, vy = c[0] - a[0], c[1] - a[1], b[0] - c[0], b[1] - c[1]
+        inside = math.hypot(ux, uy) <= a[3] + 1e-6 or math.hypot(vx, vy) <= b[3] + 1e-6
+        if c[3] == 0.0 and (inside or ux * vx + uy * vy < 0.0):
+            del pts[i]
+            i = max(i - 1, 1)
+            continue
+        i += 1
+    return pts
+
+
 @overload
 def polyline(corners: list[Corner | Link], strict: Literal[False] = False) -> np.ndarray: ...
 @overload
@@ -119,12 +138,16 @@ def polyline(corners: list[Corner | Link], strict: bool = False) -> np.ndarray |
     A corner that turns against its side gets no arc. With strict the result is None when such a turn exceeds TURN_TOL
     or when two discs overlap so that a leg has no tangent.
     """
+    corners = _binding(corners)
     out = [(corners[0][0], corners[0][1])]
     if strict and any(math.hypot(b[0] - a[0], b[1] - a[1]) < abs(b[2] * b[3] - a[2] * a[3]) * (1 - 1e-9) for a, b in zip(corners[:-1], corners[1:], strict=True)):
         return None
     dirs = [_tangent(corners[i], corners[i + 1]) for i in range(len(corners) - 1)]
     for i in range(1, len(corners) - 1):
         x, y, sg = corners[i][0], corners[i][1], corners[i][2]
+        if corners[i][3] == 0.0:  # a point corner (a passage end moved by a lane) has no disc to wrap
+            out.append((x, y))
+            continue
         t_in = math.atan2(dirs[i - 1][1], dirs[i - 1][0])
         dl = (math.atan2(dirs[i][1], dirs[i][0]) - t_in + math.pi) % (2 * math.pi) - math.pi
         if dl * sg > 0:

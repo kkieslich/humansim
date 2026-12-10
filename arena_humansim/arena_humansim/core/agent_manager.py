@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import array
+import gc
 import hashlib
 import json
 import math
@@ -113,7 +114,7 @@ from arena_humansim.core.pool import KIND_ROBOT, AgentPool, PoolAware
 from arena_humansim.core.recorder import BagRecorder, default_record_dir
 from arena_humansim.core.replay import ReplayManager, ReplayResult
 from arena_humansim.core.robot_services import RobotServiceAdvertiser
-from arena_humansim.core.spawn_scheduler import SpawnScheduler
+from arena_humansim.core.spawn_scheduler import SpawnScheduler, SpawnSpace
 from arena_humansim.core.teleport_zones import HOLD_CLEARANCE, TeleportZones, Zone
 from arena_humansim.core.viz import MarkerPublisher, publish_infrastructure, publish_module_markers
 from arena_humansim.core.world_knowledge import FormationSpec, WorldKnowledge, WorldObject
@@ -127,6 +128,7 @@ from arena_humansim.utils.event_bus import EventBus
 from arena_humansim.utils.geometry import box_wall_segments
 from arena_humansim.utils.lanes import lane_affected, resolve_clearance, resolve_lane, segments_array, sigma_meters, with_goal_corners
 from arena_humansim.utils.loggable import Loggable
+from arena_humansim.utils.mesh import SegIndex
 from arena_humansim.utils.scenario import EventScript, InteractionScript, ScenarioConfig
 from arena_humansim.utils.types import (
     AgentKind,
@@ -201,7 +203,7 @@ _RECONFIGURABLE_PARAMS = _TUNABLE_PARAMS | {
     "global_planner.comfort_radius",
     "global_planner.clearance_margin",
     "global_planner.lane_side",
-    "global_planner.lane_offset",
+    "global_planner.lane_weight",
     "global_planner.congestion_interval",
     "global_planner.stall_time",
     "local_planner",
@@ -268,6 +270,8 @@ _CMD_LABEL_IDX = {c: i for i, c in enumerate(CommandType)}
 _INTR_LABEL_IDX = len(_CMD_LABELS) - 1
 
 _LATCHED_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+#: `spawn_backlog` keeps a few states for the recorder; its counters are cumulative, so a dropped state loses nothing
+_BACKLOG_QOS = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
 def _flat(code: str, values: np.ndarray) -> array.array:
@@ -574,6 +578,11 @@ class AgentManager(TimeNode):
         self._barrier_timeouts = 0
         self._pending_scenario_spawns: deque[tuple[int, AgentStateMsg]] = deque()
         self._scenario_awareness_overrides: dict[int, AwarenessSpec] = {}
+        #: arrivals waiting in a source backlog, built at their arrival and added to the pool when they spawn
+        self._staged: dict[int, BaseAgent] = {}
+        #: the walls a spawn keeps clear of, rebuilt after the walls or obstacles changed
+        self._spawn_walls: SegIndex | None = None
+        self._spawn_walls_stale = True
         self._pending_stimuli: deque[tuple[int, int, str, float]] = deque()
         self._stimulus_levels: dict[str, float] = {}
         self._meta_dirty = True
@@ -618,6 +627,7 @@ class AgentManager(TimeNode):
 
         self._interactions_pub = self.create_publisher(InteractionFrameMsg, "interactions", QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._catch_up_pub = self.create_publisher(StringMsg, "catch_up", _LATCHED_QOS)
+        self._spawn_backlog_pub = self.create_publisher(StringMsg, "spawn_backlog", _BACKLOG_QOS)
 
         self._world_geometry_pub = self.create_publisher(
             WorldGeometryMsg,
@@ -1050,7 +1060,7 @@ class AgentManager(TimeNode):
             comfort_radius=self._float_param("global_planner.comfort_radius"),
             clearance_margin=self._float_param("global_planner.clearance_margin"),
             lane_side=str(self.get_parameter("global_planner.lane_side").value),
-            lane_offset=self._float_param("global_planner.lane_offset"),
+            lane_weight=self._float_param("global_planner.lane_weight"),
             congestion_interval=self._float_param("global_planner.congestion_interval"),
         )
         # the global planner runs on behaviour-tree ticks: its windows count calls of dt * bt_tick_interval seconds
@@ -1503,6 +1513,41 @@ class AgentManager(TimeNode):
         agent.movement = spawn_req.waypoint_movement()
         return agent
 
+    def _stage_arrival(self, spawn_req: SpawnRequest) -> None:
+        """Build an arrival's agent when it arrives, so its sampled body size is known while it waits for room. Its
+        streams are keyed on its source and release index, so the agent is the same whenever it spawns."""
+        aid = spawn_req.agent_id
+        self._rng.bind_agent(aid, f"{spawn_req.lifetime.source_name}/{spawn_req.lifetime.source_seq}")
+        agent = self._build_base_agent_from_spawn(aid, spawn_req)
+        spawn_req.agent_radius = float(agent.params.agent_radius)
+        self._staged[aid] = agent
+
+    def _drop_staged(self, agent_ids: Iterable[int]) -> None:
+        """Forget arrivals dropped from a backlog before they spawned."""
+        for aid in agent_ids:
+            if self._staged.pop(aid, None) is None:
+                continue
+            self._pinned.pop(aid, None)
+            self._scenario_awareness_overrides.pop(aid, None)
+            self._rng.remove_agent_substreams(aid)
+
+    def _spawn_space(self) -> SpawnSpace:
+        """Every body in the pool and every wall, for the arrivals waiting to spawn."""
+        if self._spawn_walls_stale:
+            segments = self._all_wall_segments()
+            ends = np.asarray(segments, dtype=np.float64).reshape(-1, 2, 2)
+            self._spawn_walls = SegIndex(ends[:, 0].copy(), ends[:, 1].copy()) if len(ends) else None
+            self._spawn_walls_stale = False
+        n = self._pool.n
+        return SpawnSpace(self._pool.pos[:n], self._pool.agent_radius[:n], self._spawn_walls)
+
+    def _publish_spawn_backlog(self) -> None:
+        """The arrivals waiting outside each source and their waits on `spawn_backlog` (a JSON string, latched, sent
+        at every change): walkers in the backlog are not in `agent_states`, these counts tell them apart."""
+        sources = self._spawn_scheduler.backlog_state(self._tick_count, self._dt)
+        state = {"sim_s": round(self._tick_count * self._dt, 3), "tick": self._tick_count, "waiting": sum(int(v["waiting"]) for v in sources.values()), "sources": sources}
+        self._spawn_backlog_pub.publish(StringMsg(data=json.dumps(state, separators=(",", ":"))))
+
     def _apply_awareness_overrides(self, aid: int, idx: int, agent: BaseAgent) -> None:
         if aid not in self._scenario_awareness_overrides:
             return
@@ -1689,11 +1734,15 @@ class AgentManager(TimeNode):
                 self._event_bus.fire(stimulus, agent_id)
 
         t0 = time.perf_counter()
-        spawn_requests = self._spawn_scheduler.tick(self._tick_count, self._dt)
-        for spawn_req in spawn_requests:
-            aid = spawn_req.agent_id if spawn_req.agent_id > 0 else self._allocate_agent_id()
-            self._rng.bind_agent(aid, f"{spawn_req.lifetime.source_name}/{spawn_req.lifetime.source_seq}")
-            agent = self._build_base_agent_from_spawn(aid, spawn_req)
+        for arrival in self._spawn_scheduler.arrive(self._tick_count, self._dt):
+            self._stage_arrival(arrival)
+        space = self._spawn_space() if self._spawn_scheduler.waiting else None
+        for spawn_req in self._spawn_scheduler.release(self._tick_count, self._dt, space):
+            aid = spawn_req.agent_id
+            agent = self._staged.pop(aid)
+            pose = agent.state.pose
+            pose.x, pose.y, pose.theta = spawn_req.pose.x, spawn_req.pose.y, spawn_req.pose.theta
+            agent.movement = spawn_req.waypoint_movement()
             self._agents[aid] = agent
             idx = self._pool.add_agent(agent)
             self._apply_awareness_overrides(aid, idx, agent)
@@ -1720,7 +1769,12 @@ class AgentManager(TimeNode):
                     agent_id=aid,
                     params=agent.params,
                     agent_type_name=agent.params.name,
+                    tick=self._tick_count,
+                    source=spawn_req.lifetime.source_name,
+                    arrival_tick=spawn_req.lifetime.arrival_tick,
                 )
+        if self._spawn_scheduler.backlog_changed:
+            self._publish_spawn_backlog()
         self._phase_end("spawn", t0)
 
         world_state = self._consume_world_state()
@@ -3345,6 +3399,7 @@ class AgentManager(TimeNode):
             self._parked_from.clear()
             self._rising.clear()
             self._despawn_monitor.clear()
+            self._drop_staged(self._spawn_scheduler.drop_backlog())
             self._spawn_scheduler.reset_counts()
             self._interaction_manager.reset()
             self._event_bus.clear()
@@ -3400,8 +3455,8 @@ class AgentManager(TimeNode):
         self._parked_from.clear()
         self._rising.clear()
         self._despawn_monitor.clear()
+        self._drop_staged(self._spawn_scheduler.clear_sources())
         self._spawn_scheduler.reset_counts()
-        self._spawn_scheduler.clear_sources()
         self._despawn_monitor.clear_sinks()
         self._interaction_manager.reset()
         self._event_bus.clear()
@@ -3413,6 +3468,7 @@ class AgentManager(TimeNode):
         self._interaction_scripts_by_tick.clear()
         self._walls.clear()
         self._walls_rev += 1
+        self._spawn_walls_stale = True
         self._obstacles.clear()
         self._lane_sources.clear()
         self._zones.clear_transfers()
@@ -3604,7 +3660,7 @@ class AgentManager(TimeNode):
             self._logger.error(response.message)
             return response
 
-        self._spawn_scheduler.clear_sources()
+        self._drop_staged(self._spawn_scheduler.clear_sources())
         self._despawn_monitor.clear_sinks()
         self._lane_sources.clear()
 
@@ -3674,11 +3730,11 @@ class AgentManager(TimeNode):
 
     def _remove_source_callback(self, request: RemoveSource.Request, response: RemoveSource.Response) -> RemoveSource.Response:
         if not request.name:
-            self._spawn_scheduler.clear_sources()
+            self._drop_staged(self._spawn_scheduler.clear_sources())
             self._lane_sources.clear()
             response.message = "Removed all sources"
         else:
-            self._spawn_scheduler.remove_source(request.name)
+            self._drop_staged(self._spawn_scheduler.remove_source(request.name))
             self._lane_sources.pop(request.name, None)
             response.message = f"Removed source {request.name}"
         self._narrow_goal_corners()
@@ -3762,9 +3818,16 @@ class AgentManager(TimeNode):
 
     def _refresh_planners(self):
         """Push current wall segments to local planner, global planner, and collision."""
+        self._spawn_walls_stale = True
         segments = self._all_wall_segments()
         for subsystem in self._wall_aware:
             subsystem.set_walls(self._walls_of(subsystem, segments))
+        # the meshes, routers and grids just built, and everything older, live as long as these walls: kept out of the
+        # cyclic garbage collector's full collections, which otherwise walk them all in some tick of the run (0.1-0.2 s
+        # with a few hundred walkers); a later refresh lets go of the old ones first
+        gc.unfreeze()
+        gc.collect()
+        gc.freeze()
 
     def _publish_world_geometry(self) -> None:
         msg = WorldGeometryMsg()

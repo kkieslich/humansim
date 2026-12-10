@@ -6,6 +6,8 @@ from collections.abc import Callable
 import attrs
 import numpy as np
 
+from arena_humansim.utils.directional_lanes import LANE_CORRIDOR_MIN
+
 #: Spacing of the samples a route is measured and moved at [m]
 STEP = 0.5
 #: A route nears or leaves a wall by at most this much per metre along it (about 27 degrees)
@@ -202,6 +204,54 @@ def _clear(points: np.ndarray, clearance: Clearance, body: float, axial: float =
     return bool(ok.all() if moved is None else ok[moved[:-1] | moved[1:]].all())
 
 
+def _square(points: np.ndarray, left: np.ndarray, d: np.ndarray, held: np.ndarray, along: float) -> np.ndarray:
+    """Per sample and side (columns: left, right) the cosine of the angle between the route and the wall the ray across
+    it meets at `d`, where that wall is `held`, else 1. A ray square to the route meets a wall at a slant 1/cos further
+    than the wall's own distance, so the route lies `offset` square to the wall where it lies `offset`/cos along the ray.
+    The wall's direction comes from the rays' hit points on it at the neighbouring samples; where the two neighbours
+    give different ones (a corner of the wall), the one nearer the route's direction. A steady wall (`along`) turns
+    from the route by at most atan(`along`), and the cosine is kept to that."""
+    out = np.ones_like(d)
+    n = len(points)
+    if n < 2:
+        return out
+    for k, sign in enumerate((1.0, -1.0)):
+        hits = points + (sign * d[:, k])[:, None] * left
+        legs = np.diff(hits, axis=0)
+        length = np.hypot(legs[:, 0], legs[:, 1])
+        ok = held[:-1, k] & held[1:, k] & (length > 1e-9)
+        safe = np.maximum(length, 1e-9)
+        back = np.where(ok, np.abs(legs[:, 0] * left[1:, 1] - legs[:, 1] * left[1:, 0]) / safe, 0.0)
+        ahead = np.where(ok, np.abs(legs[:, 0] * left[:-1, 1] - legs[:, 1] * left[:-1, 0]) / safe, 0.0)
+        best = np.zeros(n)
+        best[1:] = back
+        best[:-1] = np.maximum(best[:-1], ahead)
+        out[:, k] = np.where(best > 0.0, best, 1.0)
+    return np.clip(out, 1.0 / math.hypot(1.0, along), 1.0)
+
+
+def _lane_wall(points: np.ndarray, toward: np.ndarray, d_other: np.ndarray, other: np.ndarray, gap: np.ndarray, cast: Cast, guide_cast: Cast | None, reach: float, along: float, offset: float) -> tuple[np.ndarray, np.ndarray]:
+    """Per sample whether the guide wall on the lane side (unit directions `toward`) can be trailed although it lies
+    beyond `reach`, and its distance: the other side has a steady guide wall (`other`, at `d_other`), the lane side one
+    within twice `reach` that is steady too, and the corridor between them is one the crowd keeps lanes in
+    (`LANE_CORRIDOR_MIN`, the routers' own bound) and no wider than twice `reach`, so that the way across to the
+    lane-side wall never leaves the reach of both walls. A long-cane user keeps to the crowd's side by the wall it
+    trails, not by a line across open floor: where only one wall is in reach (a one-walled hall, a wider corridor), or
+    a free-standing pillar or no guide wall stands across, there is no lane wall and the nearer wall is trailed."""
+    far = 2.0 * reach + offset
+    d = cast(points, toward, far)
+    hit = d < far - 1e-9
+    if guide_cast is not None:
+        hit &= np.abs(d - guide_cast(points, toward, far)) <= 1e-6
+    change = np.abs(np.diff(d)) / gap
+    steady = np.ones(len(d), dtype=bool)
+    steady[1:] &= change <= along
+    steady[:-1] |= change <= along
+    steady[0] = change[0] <= along
+    width = d + d_other
+    return hit & steady & other & (d > reach) & (width >= LANE_CORRIDOR_MIN) & (width <= 2.0 * reach), d
+
+
 def follow_walls(
     polyline: np.ndarray,
     cast: Cast,
@@ -272,6 +322,7 @@ def follow_walls(
             allowed[:, k], d[:, k] = _bridge(allowed[:, k], d[:, k], hit[:, k] & (d[:, k] <= reach), at, bridge)
         allowed[:, k] = _runs(allowed[:, k], at, MIN_RUN)
     tac_allowed: np.ndarray | None = None
+    tac_near: np.ndarray | None = None
     s_tac: np.ndarray | None = None
     if tactile_cast is not None:
         tac_eps = min(TACTILE_OVERLAP, reach)
@@ -283,6 +334,7 @@ def follow_walls(
         for k in range(2):
             clear_los = np.where(s_tac[:, k] >= 0.0, s_tac[:, k] < d[:, 0] - 1e-6, -s_tac[:, k] < d[:, 1] - 1e-6)
             tac_hit[:, k] &= clear_los & (np.abs(s_tac[:, k]) <= reach + 1e-9)
+        tac_near = tac_hit.any(axis=1)
         both_hit = tac_hit[:-1] & tac_hit[1:]
         tac_change = np.where(both_hit, np.abs(np.diff(s_tac, axis=0)) / gap[:, None], np.inf)
         tac_steady = np.ones((n, 2), dtype=bool)
@@ -301,12 +353,26 @@ def follow_walls(
                 tac_allowed[:, k], s_tac[:, k] = _bridge(tac_allowed[:, k], s_tac[:, k], no_known, at, bridge)
             tac_allowed[:, k] = _runs(tac_allowed[:, k], at, MIN_RUN)
 
+    if either and prefer != 0.0 and reach > 0.0:
+        # the lane-side wall of a two-way corridor, where no floor tactile guide is in reach (those stay first)
+        k = sides.index(prefer)
+        lane_wall, d_lane = _lane_wall(points, left * prefer, d[:, 1 - k], hit[:, 1 - k] & steady[:, 1 - k] & is_guide[:, 1 - k], gap, cast, guide_cast, reach, along, offset)
+        if tac_near is not None:
+            lane_wall &= ~tac_near
+        if lane_wall.any():
+            d[:, k] = np.where(lane_wall & ~allowed[:, k], d_lane, d[:, k])
+            held = allowed[:, k] | lane_wall
+            if bridge > 0.0:
+                held, d[:, k] = _bridge(held, d[:, k], held, at, bridge)
+            allowed[:, k] = _runs(held, at, MIN_RUN)
+
     has_tactile = tac_allowed is not None and bool(tac_allowed.any())
+    across = offset / _square(points, left, d, allowed, along)
     if not has_tactile:
         if not allowed.any():
             return none
         weight = np.concatenate([[gap[0] / 2], (gap[:-1] + gap[1:]) / 2, [gap[-1] / 2]])
-        want = np.column_stack([np.zeros(n), np.maximum(d[:, 0] - offset, 0.0), -np.maximum(d[:, 1] - offset, 0.0)])
+        want = np.column_stack([np.zeros(n), np.maximum(d[:, 0] - across[:, 0], 0.0), -np.maximum(d[:, 1] - across[:, 1], 0.0)])
         cost = np.full((n, 3), np.inf)
         cost[:, 0] = np.where(allowed.any(axis=1), weight * (WORTH if either else 1e6), 0.0)
         for k in range(2):
@@ -319,7 +385,7 @@ def follow_walls(
         assert tac_allowed is not None and s_tac is not None
         weight = np.concatenate([[gap[0] / 2], (gap[:-1] + gap[1:]) / 2, [gap[-1] / 2]])
         any_guide = allowed.any(axis=1) | tac_allowed.any(axis=1)
-        want = np.column_stack([np.zeros(n), np.maximum(d[:, 0] - offset, 0.0), -np.maximum(d[:, 1] - offset, 0.0), s_tac[:, 0], s_tac[:, 1]])
+        want = np.column_stack([np.zeros(n), np.maximum(d[:, 0] - across[:, 0], 0.0), -np.maximum(d[:, 1] - across[:, 1], 0.0), s_tac[:, 0], s_tac[:, 1]])
         cost = np.full((n, 5), np.inf)
         cost[:, 0] = np.where(any_guide, weight * ((WORTH + TACTILE_PREF) if either else 1e6), 0.0)
         for k in range(2):

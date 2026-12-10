@@ -4,7 +4,6 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
-from numba import njit
 
 from arena_humansim.core import interaction_classes
 from arena_humansim.core.agents.types import MAX_HARMONICS
@@ -16,15 +15,9 @@ if TYPE_CHECKING:
     from arena_humansim.core.agents import BaseAgent
     from arena_humansim.global_planner import PassageCommand
 
-MODE_NORMAL = 0
-MODE_ROTATE = 1
-MODE_REVERSE = 2
-
+#: A row told to roll back behind its hold point (`PassageCommand.back`) does so at this speed [m/s]
 REVERSE_SPEED = 0.3
-ROTATE_DONE_RAD = 0.15
-COOLDOWN_S = 2.0
-RESTALL_AFTER_S = 1.0
-IMPROVE_M = 0.05
+#: A long body this close to its goal turns to its velocity as any other (`body_heading_target`) [m]
 GOAL_NEAR_M = 0.3
 MIN_SPEED_FACTOR = 0.05
 _TWO_PI = 2.0 * math.pi
@@ -49,7 +42,11 @@ def body_heading_target(pool: AgentPool, rows: np.ndarray, vel_theta: np.ndarray
 
 
 class LocomotionExtension(PoolAware):
-    """Gait phase, speed and sway profiles, kinematics modes and stall recovery for the pool's active rows."""
+    """Gait phase, speed and sway profiles and kinematics modes for the pool's active rows. A row that stalls is the
+    global planner's: it judges a stall by the row's own progress along its route and plans the row round the passage it
+    is stuck in (`GlobalPlanner._stalled`). An `along_heading` row turns onto that route as it drives, pivoting on the
+    spot at `pivot_angular_velocity` where the route turns back (manual and power wheelchairs turn on the spot), so it
+    needs no manoeuvre of its own."""
 
     _pool: AgentPool
     _commanded: bool = False
@@ -77,14 +74,6 @@ class LocomotionExtension(PoolAware):
         self.lateral_bias = np.zeros(capacity, dtype=f64)
         self.lateral_amp = np.zeros((capacity, MAX_HARMONICS), dtype=f64)
         self.lateral_phase = np.zeros((capacity, MAX_HARMONICS), dtype=f64)
-        self.stall_after = np.zeros(capacity, dtype=f64)
-        self.reverse_m = np.zeros(capacity, dtype=f64)
-        self.mode = np.zeros(capacity, dtype=np.uint8)
-        self.stall_timer = np.zeros(capacity, dtype=f64)
-        self.best_goal_dist = np.full(capacity, np.inf, dtype=f64)
-        self.goal_seen = np.zeros((capacity, 2), dtype=f64)
-        self.reversed_m = np.zeros(capacity, dtype=f64)
-        self.cooldown = np.zeros(capacity, dtype=f64)
         self.overlay_stored = np.zeros(capacity, dtype=np.bool_)
         self.overlay_factor = np.ones(capacity, dtype=f64)
         self.overlay_sway = np.zeros((capacity, 2), dtype=f64)
@@ -112,14 +101,6 @@ class LocomotionExtension(PoolAware):
             self.lateral_bias,
             self.lateral_amp,
             self.lateral_phase,
-            self.stall_after,
-            self.reverse_m,
-            self.mode,
-            self.stall_timer,
-            self.best_goal_dist,
-            self.goal_seen,
-            self.reversed_m,
-            self.cooldown,
             self.overlay_stored,
             self.overlay_factor,
             self.overlay_sway,
@@ -164,14 +145,6 @@ class LocomotionExtension(PoolAware):
             self.lateral_phase[idx, k] = phase
         self.speed_bias[idx] = self._time_mean(idx, self.speed_amp, self.speed_phase)
         self.lateral_bias[idx] = self._time_mean(idx, self.lateral_amp, self.lateral_phase)
-        self.stall_after[idx] = loc.recovery_stall_after_s
-        self.reverse_m[idx] = loc.recovery_reverse_m
-        self.mode[idx] = MODE_NORMAL
-        self.stall_timer[idx] = 0.0
-        self.best_goal_dist[idx] = np.inf
-        self.goal_seen[idx] = np.nan
-        self.reversed_m[idx] = 0.0
-        self.cooldown[idx] = 0.0
         self.overlay_stored[idx] = False
         self.overlay_factor[idx] = 1.0
         self.overlay_sway[idx] = 0.0
@@ -204,8 +177,8 @@ class LocomotionExtension(PoolAware):
         return float((2.0 * self.warp_split[idx] - 1.0) * np.sum(amp[idx] * lobe))
 
     def heading_owned_mask(self, n: int) -> np.ndarray:
-        """Rows over [:n] whose heading must not follow the velocity in the integrator: along_heading rows and rows in recovery."""
-        return self.active[:n] & ((self.kinematics[:n] == 1) | (self.mode[:n] != MODE_NORMAL))
+        """Rows over [:n] whose heading must not follow the velocity in the integrator: along_heading rows."""
+        return self.active[:n] & (self.kinematics[:n] == 1)
 
     def restore(self, pool: AgentPool) -> None:
         """Take the previous tick's overlay back out of pool.vel and note each active row's heading before the planners run."""
@@ -224,8 +197,8 @@ class LocomotionExtension(PoolAware):
 
     def set_passage(self, pool: AgentPool, commands: Mapping[int, PassageCommand]) -> None:
         """Take the planner's lane and hold commands until the next call: a row with a locomotion profile in a lane steers
-        its heading at its goal (`pool.steer_to_goal`); any held row slows down to stop at its hold point (one with a
-        locomotion profile makes no stall recovery there), a row told to roll back does so until it is behind the point."""
+        its heading at its goal (`pool.steer_to_goal`); any held row slows down to stop at its hold point, a row told to roll
+        back does so until it is behind the point."""
         n = pool.n
         if not commands and not self._commanded:
             return
@@ -246,7 +219,7 @@ class LocomotionExtension(PoolAware):
     def _hold(self, pool: AgentPool, rows: np.ndarray, dt: float) -> None:
         """Slow each held row so that it stops at its hold point (at its `max_acceleration`, never past it), or roll it
         back behind it."""
-        held = rows[self.hold[rows] & (self.mode[rows] == MODE_NORMAL)]
+        held = rows[self.hold[rows]]
         if held.size == 0:
             return
         at = self.hold_at[held]
@@ -270,11 +243,9 @@ class LocomotionExtension(PoolAware):
             if self._commanded:
                 self._hold(pool, np.flatnonzero(self.hold[: pool.n]), dt)
             return
-        self._recover(pool, rows, dt)
-        mode = self.mode[rows]
         theta = pool.theta[rows]
         vel = pool.vel[rows]
-        along = (self.kinematics[rows] == 1) & (mode == MODE_NORMAL)
+        along = self.kinematics[rows] == 1
         turning = along & ~provides_heading[rows]
         if turning.any():
             t_rows = rows[turning]
@@ -292,90 +263,8 @@ class LocomotionExtension(PoolAware):
             a_rows = rows[along]
             forward = np.maximum(np.sum(vel[along] * f[along], axis=1), 0.0)
             pool.vel[a_rows] = forward[:, None] * f[along]
-        rotate = mode == MODE_ROTATE
-        if rotate.any():
-            pool.vel[rows[rotate]] = 0.0
-        reverse = mode == MODE_REVERSE
-        if reverse.any():
-            pool.vel[rows[reverse]] = -REVERSE_SPEED * f[reverse]
         if self._commanded:
             self._hold(pool, np.flatnonzero(self.hold[: pool.n]), dt)
-
-    @staticmethod
-    def _in_same_direction_queue(pool: AgentPool, rec: np.ndarray, dist: np.ndarray) -> np.ndarray:
-        """True for recovering rows queued behind a neighbor ahead moving or intending the same direction."""
-        in_queue = np.zeros(rec.size, dtype=np.bool_)
-        n = pool.n
-        indptr = pool.neighbor_indptr
-        indices = pool.neighbor_indices
-        if n == 0 or len(indices) == 0 or len(indptr) <= n:
-            return in_queue
-        _in_same_direction_queue_kernel(
-            rec,
-            dist,
-            pool.pos[:n],
-            pool.vel[:n],
-            pool.goal_pos[:n],
-            pool.has_goal[:n],
-            pool.agent_radius[:n],
-            pool.axial_offset[:n],
-            indptr,
-            indices,
-            in_queue,
-        )
-        return in_queue
-
-    def _recover(self, pool: AgentPool, rows: np.ndarray, dt: float) -> None:
-        rec = rows[self.stall_after[rows] > 0.0]
-        if rec.size == 0:
-            return
-        self.cooldown[rec] = np.maximum(self.cooldown[rec] - dt, 0.0)
-        goal = pool.goal_pos[rec]
-        delta = goal - pool.pos[rec]
-        dist = np.hypot(delta[:, 0], delta[:, 1])
-        tracked = pool.has_goal[rec] & (pool.desired_vel[rec] > 0.0) & (dist > GOAL_NEAR_M)
-        if self._commanded:
-            tracked &= ~self.hold[rec]
-        new_goal = np.any(goal != self.goal_seen[rec], axis=1)
-        self.goal_seen[rec] = goal
-        improved = dist < self.best_goal_dist[rec] - IMPROVE_M
-        reset = ~tracked | new_goal | improved
-        in_queue = self._in_same_direction_queue(pool, rec, dist) & tracked & (self.mode[rec] == MODE_NORMAL)
-        self.best_goal_dist[rec] = np.where(reset, dist, self.best_goal_dist[rec])
-        self.stall_timer[rec] = np.where(reset, 0.0, np.where(in_queue, self.stall_timer[rec], self.stall_timer[rec] + dt))
-        self.mode[rec] = np.where(tracked, self.mode[rec], MODE_NORMAL)
-        mode = self.mode[rec]
-
-        in_reverse = mode == MODE_REVERSE
-        self.reversed_m[rec] = np.where(in_reverse, self.reversed_m[rec] + REVERSE_SPEED * dt, 0.0)
-        reverse_done = in_reverse & (self.reversed_m[rec] >= self.reverse_m[rec])
-        mode = np.where(reverse_done, MODE_ROTATE, mode)
-
-        heading = self.pre_theta[rec]
-        bearing = np.arctan2(delta[:, 1], delta[:, 0])
-        err = np.arctan2(np.sin(bearing - heading), np.cos(bearing - heading))
-        in_rotate = mode == MODE_ROTATE
-        rotate_done = in_rotate & (np.abs(err) < ROTATE_DONE_RAD)
-        mode = np.where(rotate_done, MODE_NORMAL, mode)
-        self.cooldown[rec] = np.where(rotate_done, COOLDOWN_S, self.cooldown[rec])
-        self.stall_timer[rec] = np.where(rotate_done, 0.0, self.stall_timer[rec])
-        # progress after a recovery counts from where the manoeuvre left the row: the reverse moved it away from its goal on
-        # purpose, and measured against the best distance before it every reverse looked like a fresh stall (reverse again
-        # after RESTALL_AFTER_S unless it regained reverse_m + IMPROVE_M within that second): a reverse loop in a crowd
-        self.best_goal_dist[rec] = np.where(rotate_done, dist, self.best_goal_dist[rec])
-
-        threshold = np.where(self.cooldown[rec] > 0.0, np.minimum(self.stall_after[rec], RESTALL_AFTER_S), self.stall_after[rec])
-        stalled = tracked & (mode == MODE_NORMAL) & ~rotate_done & ~in_queue & (self.stall_timer[rec] >= threshold)
-        to_reverse = stalled & (self.cooldown[rec] > 0.0) & (self.reverse_m[rec] > 0.0)
-        mode = np.where(to_reverse, MODE_REVERSE, np.where(stalled, MODE_ROTATE, mode))
-        self.stall_timer[rec] = np.where(stalled, 0.0, self.stall_timer[rec])
-        self.reversed_m[rec] = np.where(to_reverse, 0.0, self.reversed_m[rec])
-        self.mode[rec] = mode
-
-        rotating = in_rotate | (mode == MODE_ROTATE)
-        owned = rotating | (mode == MODE_REVERSE)
-        max_d = pool.pivot_angular_velocity[rec] * dt
-        pool.theta[rec[owned]] = (heading + np.where(rotating, np.clip(err, -max_d, max_d), 0.0))[owned]
 
     def overlay(self, pool: AgentPool, dt: float, standing: np.ndarray | None = None) -> None:
         """Advance the gait phase and lay the speed and sway profiles over pool.vel for this tick's integration only, `standing` rows gaiting as at rest and moved unprofiled."""
@@ -388,7 +277,7 @@ class LocomotionExtension(PoolAware):
         cadence = np.clip(self.cadence_base[rows] + self.cadence_per_speed[rows] * np.where(still, 0.0, speed), self.cadence_min[rows], self.cadence_max[rows])
         self.cadence[rows] = cadence
         self.phase[rows] += _TWO_PI * cadence * dt
-        normal = (self.mode[rows] == MODE_NORMAL) & ~still
+        normal = ~still
         factor = np.where(normal, np.maximum(1.0 + self.speed_scale[rows] * self._profile(rows, self.speed_amp, self.speed_phase, self.speed_bias), MIN_SPEED_FACTOR), 1.0)
         lateral = np.where(normal & (self.kinematics[rows] == 0), speed * self._profile(rows, self.lateral_amp, self.lateral_phase, self.lateral_bias), 0.0)
         theta = pool.theta[rows]
@@ -407,62 +296,3 @@ class LocomotionExtension(PoolAware):
     def frame_arrays(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         act = self.active[rows]
         return np.where(act, self.phase[rows], 0.0), np.where(act, self.cadence[rows], 0.0)
-
-
-@njit(cache=True)
-def _in_same_direction_queue_kernel(
-    rec: np.ndarray,
-    dist: np.ndarray,
-    pos: np.ndarray,
-    vel: np.ndarray,
-    goal: np.ndarray,
-    has_goal: np.ndarray,
-    radii: np.ndarray,
-    axial: np.ndarray,
-    indptr: np.ndarray,
-    indices: np.ndarray,
-    out: np.ndarray,
-) -> None:
-    """Set out[k] True when recovering agent row=rec[k] follows a moving same-direction neighbor ahead."""
-    for k in range(rec.size):
-        if dist[k] <= GOAL_NEAR_M:
-            continue
-        row = rec[k]
-        if not has_goal[row]:
-            continue
-        lo = indptr[row]
-        hi = indptr[row + 1]
-        if hi <= lo:
-            continue
-        gx = goal[row, 0] - pos[row, 0]
-        gy = goal[row, 1] - pos[row, 1]
-        gn = math.hypot(gx, gy)
-        if gn < 1e-9:
-            gn = 1e-9
-        ex = gx / gn
-        ey = gy / gn
-        ri = radii[row]
-        ai = axial[row]
-        for q in range(lo, hi):
-            nbr = indices[q]
-            rx = pos[nbr, 0] - pos[row, 0]
-            ry = pos[nbr, 1] - pos[row, 1]
-            fwd = rx * ex + ry * ey
-            if fwd <= 0.15 or fwd >= ri + radii[nbr] + ai + axial[nbr] + 1.5:
-                continue
-            lat = abs(rx * ey - ry * ex)
-            if lat >= ri + radii[nbr] + 0.45:
-                continue
-            fwd_vel = vel[nbr, 0] * ex + vel[nbr, 1] * ey
-            if fwd_vel > 0.05:
-                out[k] = True
-                break
-            if has_goal[nbr] and fwd_vel > 0.02:
-                ngx = goal[nbr, 0] - pos[nbr, 0]
-                ngy = goal[nbr, 1] - pos[nbr, 1]
-                ngn = math.hypot(ngx, ngy)
-                if ngn < 1e-9:
-                    ngn = 1e-9
-                if (ngx * ex + ngy * ey) / ngn > 0.3:
-                    out[k] = True
-                    break

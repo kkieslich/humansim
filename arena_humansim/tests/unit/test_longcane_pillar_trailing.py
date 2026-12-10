@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import KINEMATICS, SampledLocomotion, WallTrailing
-from arena_humansim.global_planner import LANE_OFFSET_M
+from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import NavMeshPlanner
 from arena_humansim.global_planner.wall_following import sample
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
@@ -50,7 +50,7 @@ def _make_planner(walls: list[Segment]) -> NavMeshPlanner:
         comfort_radius=0.6,
         clearance_margin=0.25,
         lane_side="left",
-        lane_offset=LANE_OFFSET_M,
+        lane_weight=LANE_WEIGHT,
     )
     planner.set_walls(walls)
     planner.set_timing(0.05, 8.0)
@@ -134,9 +134,10 @@ def test_narrow_bulkhead_doorway_has_no_pre_door_camel_hump_and_preserves_other_
     planner.compute([cane, adult, chair], cmds)
 
     cane_pts = sample(np.array([(w.x, w.y) for w in planner.get_cached_paths()[1]]), 0.05)[0]
-    before_door = cane_pts[(cane_pts[:, 0] >= 18.0) & (cane_pts[:, 0] <= 26.0)]
-    # No camel-back overshoot above the north door jamb clearance (20.75 - 0.30 = 20.45) before x = 26.0
-    assert before_door[:, 1].max() <= 20.75 - 0.30 + 1e-2
+    # In the 12 m hall the cane keeps its lane (north) half; through the mouth it keeps the north jamb's clearance
+    # (20.75 - 0.30 = 20.45) with no camel-back overshoot
+    before_door = cane_pts[(cane_pts[:, 0] >= 25.0) & (cane_pts[:, 0] <= 26.0)]
+    assert len(before_door) and before_door[:, 1].max() <= 20.75 - 0.30 + 1e-2
     in_corridor = cane_pts[(cane_pts[:, 0] >= 30.0) & (cane_pts[:, 0] <= 35.0)]
     assert in_corridor[:, 1] == pytest.approx(22.0 - 0.42, abs=0.03)
 
@@ -181,19 +182,14 @@ def test_2p4m_corridor_partition_wall_between_two_doorways_is_retained_in_guide_
     guide_segs = planner._guide_rays().segments
     # All 4 outer segments + west_flank + short_partition_2p4m + east_flank = 7 segments retained!
     assert len(guide_segs) == 7
-    assert any(
-        math.isclose(float(s[0]), 8.8, abs_tol=1e-6)
-        and math.isclose(float(s[1]), -1.5, abs_tol=1e-6)
-        and math.isclose(float(s[2]), 11.2, abs_tol=1e-6)
-        and math.isclose(float(s[3]), -1.5, abs_tol=1e-6)
-        for s in guide_segs
-    )
+    assert any(math.isclose(float(s[0]), 8.8, abs_tol=1e-6) and math.isclose(float(s[1]), -1.5, abs_tol=1e-6) and math.isclose(float(s[2]), 11.2, abs_tol=1e-6) and math.isclose(float(s[3]), -1.5, abs_tol=1e-6) for s in guide_segs)
 
-    # Verify a blind_white_cane walker heading westbound along y = -2.3 trails the 2.4 m partition at y = -1.5 - 0.42 = -1.92.
-    cane = _cane(agent_factory, 1, 18.5, -1.92)
+    # Verify a blind_white_cane walker heading eastbound (lane side left: the partition's side of the corridor) trails the
+    # 2.4 m partition at y = -1.5 - 0.42 = -1.92.
+    cane = _cane(agent_factory, 1, 1.5, -1.92)
     planner.compute(
         [cane],
-        {1: HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=1.5, y=-1.92), desired_velocity=0.75)},
+        {1: HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=18.5, y=-1.92), desired_velocity=0.75)},
     )
     pts = sample(np.array([(w.x, w.y) for w in planner.get_cached_paths()[1]]), 0.05)[0]
     along_partition = pts[(pts[:, 0] >= 9.3) & (pts[:, 0] <= 10.7)]

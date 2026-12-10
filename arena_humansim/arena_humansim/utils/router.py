@@ -1,20 +1,29 @@
 from __future__ import annotations
 
-import heapq
+import functools
 import math
+import threading
+from collections.abc import Callable, Generator
+from concurrent.futures import Future, ThreadPoolExecutor
 
+import numba
 import numpy as np
+from numba import njit, prange
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components, dijkstra
+from scipy.sparse.csgraph import connected_components
 
+from arena_humansim.utils.directional_lanes import LaneField
 from arena_humansim.utils.funnel import funnel, polyline
 from arena_humansim.utils.mesh import CELL, TOL, Mesh, SegIndex, _cross, _expand, _pt_seg, _seg_seg
 
 VERIFY_EPS = 5e-3  # accepted shortfall below r
 MAX_INSERT = 4
 MAX_RESEARCH = 4
-ASTAR_CAP = 300  # expansions before a one-off query switches to a scipy Dijkstra tree
+ASTAR_CAP = 300  # expansions before a one-off query switches to a Dijkstra tree
 TREE_CACHE = 64
+#: A goal whose tree was asked for this often between two weight changes has its tree built anew in the background
+#: after the next change (`Router._prefetch`): the targets of many walkers, not the one-off goals of single plans
+PREFETCH_USES = 2
 GAP_SHARE = 0.45  # share of a passage width that one corner disc may take
 ROOM = 0.8  # share of the distance to a terminal that a corner disc may take
 SLOPE = 0.5  # max growth of the corner radius per metre along a channel side
@@ -22,14 +31,474 @@ SNAP_MARGIN = 0.01  # a snapped point ends up this far outside the inflation ban
 SNAP_TRIES = 8
 REACH_NUDGE = 1e-3  # candidates start this far inside their triangle so the snap pushes them to its side of a wall [m]
 REACH_TRIES = 12
+#: Crossing points are sampled along each passable mesh edge at most this far apart, at least `r` from its ends, at most
+#: `PORTAL_MAX` per edge: the route search prices the straight steps between them, so the channel it picks is the one
+#: whose taut path is shortest up to this spacing (pricing edge midpoints instead picks channels that zig-zag)
+PORTAL_STEP, PORTAL_MAX = 0.5, 32
+#: Edges are probed for crossing a corridor's lane lines at points this far apart [m]; a lane-line point this close to
+#: another one on its edge replaces it [m]
+LANE_LINE_STEP, LANE_LINE_MERGE = 0.1, 0.05
+#: A sight line is taken as the route only where it keeps at most this share of the body on the far side of its lane
+LANE_SIGHT_SHARE = 0.25
+#: Points sampled along a sight line to check its lane, at most this far apart [m]
+LANE_SIGHT_STEP = 1.0
 
 Route = tuple[np.ndarray, np.ndarray]
+#: A planning step that hands out searches to run (`Router.plan_batch_steps`): it yields the searches it needs, is sent
+#: their results in that order, and returns its own result
+Steps = Generator[list[Callable[[], object]], list, object]
+
+
+def _lane_lines(mesh: Mesh, frame: LaneField) -> tuple[np.ndarray, np.ndarray]:
+    """Edge and distance along it where the free edges of `mesh` cross the lane lines of `frame`'s corridors: the lines
+    at whole multiples of `PORTAL_STEP` from a corridor's centre (`LaneField.offsets`), found between points
+    `LANE_LINE_STEP` apart and placed by linear interpolation. Cached on the mesh per frame: every router of a mesh
+    samples on them."""
+    hit = mesh.lane_lines.get(id(frame))
+    if hit is not None and hit[0] is frame:
+        return hit[1], hit[2]
+    pe = np.flatnonzero(~mesh.e_con & (mesh.e_t0 >= 0) & (mesh.e_t1 >= 0))
+    n = np.ceil(mesh.e_len[pe] / LANE_LINE_STEP).astype(np.int64) + 1
+    e = np.repeat(pe, n)
+    along = _expand(np.zeros(len(pe), np.int64), n) * np.repeat(mesh.e_len[pe] / (n - 1), n)
+    pts = mesh.P[mesh.ea[e]] + (along / mesh.e_len[e])[:, None] * (mesh.P[mesh.eb[e]] - mesh.P[mesh.ea[e]])
+    g, _, w = frame.offsets(pts)
+    level = np.where(w > 0.0, np.hypot(g[:, 0], g[:, 1]) / PORTAL_STEP, np.nan)
+    a, b = level[:-1], level[1:]
+    lo = np.floor(np.fmin(a, b))
+    i = np.flatnonzero((e[1:] == e[:-1]) & np.isfinite(a) & np.isfinite(b) & (np.floor(np.fmax(a, b)) > lo))
+    line = np.floor(np.fmax(a[i], b[i]))  # the lane line crossed between two probes (they are close: one per pair)
+    out = (e[i], along[i] + (line - a[i]) / (b[i] - a[i]) * (along[i + 1] - along[i]))
+    mesh.lane_lines[id(frame)] = (frame, *out)
+    return out
+
+
+def _lane_line_offsets(mesh: Mesh, frame: LaneField) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`LaneField.offsets` at the lane-line points of `_lane_lines`, cached with them: they are crossing points of every
+    router of the mesh."""
+    le, la = _lane_lines(mesh, frame)
+    hit = mesh.lane_lines[id(frame)]
+    if len(hit) < 4:
+        t = la / np.maximum(mesh.e_len[le], TOL)
+        xy = mesh.P[mesh.ea[le]] + t[:, None] * (mesh.P[mesh.eb[le]] - mesh.P[mesh.ea[le]])
+        hit = mesh.lane_lines[id(frame)] = (*hit, frame.offsets(xy))
+    return hit[3]
+
+
+@njit(cache=True)
+def _stable_order(key: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """`np.argsort(key, kind="stable")` for keys in 0..n-1 (a counting sort), and the row pointers of the sorted keys."""
+    ptr = np.zeros(n + 1, np.int64)
+    for k in key:
+        ptr[k + 1] += 1
+    for i in range(n):
+        ptr[i + 1] += ptr[i]
+    pos = ptr[:-1].copy()
+    order = np.empty(len(key), np.int64)
+    for i in range(len(key)):
+        k = key[i]
+        order[pos[k]] = i
+        pos[k] += 1
+    return order, ptr
+
+
+@njit(cache=True, parallel=True)
+def _step_costs(xy: np.ndarray, src: np.ndarray, dst: np.ndarray, g: np.ndarray, t: np.ndarray, w: np.ndarray, side: float, tau: float, weight: float, tol: float, out: np.ndarray) -> None:
+    """Per step src -> dst its length times `1 + weight` times the mean `LaneField.wrong_side` of its two ends."""
+    for i in prange(len(src)):
+        a, b = src[i], dst[i]
+        sx, sy = xy[b, 0] - xy[a, 0], xy[b, 1] - xy[a, 1]
+        length = math.hypot(sx, sy)
+        ln = max(length, tol)
+        dx, dy = sx / ln, sy / ln
+        wrong = 0.0
+        for k in (a, b):
+            along = dx * t[k, 0] + dy * t[k, 1]
+            sg = -1.0 if along < 0.0 else 1.0
+            lateral = sg * t[k, 0] * g[k, 1] - sg * t[k, 1] * g[k, 0]
+            wrong += w[k] * abs(along) * min(max(0.5 - side * lateral / (2.0 * tau), 0.0), 1.0)
+        out[i] = length * (1.0 + weight * 0.5 * wrong)
+
+
+@njit(cache=True)
+def _two_mul(x: float, y: float) -> tuple[float, float]:
+    """x * y rounded and its exact rounding error (Dekker's split; `fma(x, y, -z)` where the C library has it)."""
+    z = x * y
+    t = x * 134217729.0
+    xh = t - (t - x)
+    xl = x - xh
+    t = y * 134217729.0
+    yh = t - (t - y)
+    yl = y - yh
+    return z, ((xh * yh - z) + xh * yl + xl * yh) + xl * yl
+
+
+@njit(cache=True)
+def _hypot(dx: float, dy: float) -> float:
+    """`math.hypot(dx, dy)` bit for bit as CPython 3.12 computes it (`vector_norm`: lossless scaling and squaring, a
+    compensated sum, one differential correction); the C library's `hypot`, which numba calls, differs in the last bit
+    for about one pair in 200, and the search's heap order (`_astar_csr`) must be the one of the Python search."""
+    a, b = abs(dx), abs(dy)
+    mx = a if a > b else b
+    if math.isinf(mx):
+        return mx
+    if math.isnan(dx) or math.isnan(dy):
+        return math.nan
+    if mx == 0.0:
+        return mx
+    e = math.frexp(mx)[1]
+    scale = math.ldexp(1.0, -e)
+    csum, frac1, frac2 = 1.0, 0.0, 0.0
+    for x in (a * scale, b * scale):
+        hi, lo = _two_mul(x, x)
+        s = csum + hi
+        frac2 += (csum - s) + hi
+        csum = s
+        frac1 += lo
+    h = math.sqrt(csum - 1.0 + (frac1 + frac2))
+    hi, lo = _two_mul(-h, h)
+    s = csum + hi
+    frac2 += (csum - s) + hi
+    csum = s
+    frac1 += lo
+    x = csum - 1.0 + (frac1 + frac2)
+    h += x / (2.0 * h)
+    return h / scale
+
+
+@njit(cache=True, inline="always")
+def _a_less(a: int, b: int, hf: np.ndarray, hg: np.ndarray, goal: int) -> bool:
+    """Whether A* entry `a` pops before `b`: (f, g, node) compared as Python compares tuples, the goal (`goal`) as -1."""
+    if hf[a] != hf[b]:
+        return hf[a] < hf[b]
+    if hg[a] != hg[b]:
+        return hg[a] < hg[b]
+    return (-1 if a == goal else a) < (-1 if b == goal else b)
+
+
+@njit(cache=True, inline="always")
+def _a_up(heap: np.ndarray, pos: np.ndarray, i: int, hf: np.ndarray, hg: np.ndarray, goal: int) -> None:
+    """Move the entry at heap slot `i` up to its place."""
+    n = heap[i]
+    while i > 0:
+        p = (i - 1) >> 1
+        if not _a_less(n, heap[p], hf, hg, goal):
+            break
+        heap[i] = heap[p]
+        pos[heap[i]] = i
+        i = p
+    heap[i] = n
+    pos[n] = i
+
+
+@njit(cache=True, nogil=True)
+def _astar_csr(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, xy: np.ndarray, pe: np.ndarray, gx: float, gy: float, s_nodes: np.ndarray, s_cost: np.ndarray, g_nodes: np.ndarray, g_cost: np.ndarray, banned: np.ndarray, n_edges: int, avoid: np.ndarray, use_avoid: bool, cap: int) -> tuple[np.ndarray, bool]:
+    """A* from the start crossing points (`s_nodes` at `s_cost`) to the goal (reached from `g_nodes` at `g_cost`) over
+    the forward step graph (`indptr`, `indices`, `data`), the straight distance to the goal (`_hypot`) as heuristic.
+    The former Python `Router._astar` step for step: it pushed (f, g, node) on a heap (the goal as node -1) on every
+    lower cost and skipped the entries of closed points, so the entries it acted on popped in the order Python compares
+    those tuples. Here each point has one entry, lowered in place (an indexed heap), popped in that order; a closed
+    point that gets a lower cost takes it and its parent but no entry, as there. Steps between mesh edges whose key
+    `a * n_edges + b` is in `banned` (sorted) are left out; with `use_avoid` a step costs its weight times the mean
+    `avoid` of its two mesh edges. Returns the path and whether one was found (none past `cap` closed points, 0: none)."""
+    N = len(indptr) - 1
+    goal = N
+    best = np.full(N + 1, np.inf)
+    parent = np.empty(N + 1, np.int64)
+    pos = np.full(N + 1, -1, np.int64)  # heap slot; -1 never pushed, -2 closed
+    hf = np.empty(N + 1)
+    hg = np.empty(N + 1)
+    hcache = np.full(N, -1.0)
+    heap = np.empty(N + 1, np.int64)
+    is_goal = np.zeros(N, np.bool_)
+    goal_cost = np.empty(N)
+    for k in range(len(g_nodes)):
+        is_goal[g_nodes[k]] = True
+        goal_cost[g_nodes[k]] = g_cost[k]
+    # the mesh edges some banned step leaves from: only their points look their steps up
+    ban_from = np.zeros(n_edges if len(banned) else 0, np.bool_)
+    for key in banned:
+        ban_from[key // n_edges] = True
+    size = 0
+    for k in range(len(s_nodes)):
+        n, c = s_nodes[k], s_cost[k]
+        best[n] = c
+        parent[n] = -1
+        h = hcache[n] = _hypot(xy[n, 0] - gx, xy[n, 1] - gy)
+        hf[n], hg[n] = c + h, c
+        heap[size] = n
+        pos[n] = size
+        size += 1
+        _a_up(heap, pos, pos[n], hf, hg, goal)
+    n_closed, nb = 0, len(banned)
+    while size > 0:
+        n = heap[0]
+        size -= 1
+        if size > 0:
+            # the last entry sifts down from the top
+            last = heap[size]
+            i = 0
+            while True:
+                c = 2 * i + 1
+                if c >= size:
+                    break
+                if c + 1 < size and _a_less(heap[c + 1], heap[c], hf, hg, goal):
+                    c += 1
+                if not _a_less(heap[c], last, hf, hg, goal):
+                    break
+                heap[i] = heap[c]
+                pos[heap[i]] = i
+                i = c
+            heap[i] = last
+            pos[last] = i
+        pos[n] = -2
+        if n == goal:
+            cnt, m = 0, parent[goal]
+            while m != -1:
+                cnt += 1
+                m = parent[m]
+            out = np.empty(cnt, np.int64)
+            m = parent[goal]
+            for k in range(cnt - 1, -1, -1):
+                out[k] = m
+                m = parent[m]
+            return out, True
+        g0 = hg[n]
+        n_closed += 1
+        if cap > 0 and n_closed > cap:
+            return np.empty(0, np.int64), False
+        if is_goal[n]:
+            c2 = g0 + goal_cost[n]
+            if c2 < best[goal]:
+                best[goal] = c2
+                parent[goal] = n
+                hf[goal], hg[goal] = c2, c2
+                if pos[goal] < 0:
+                    heap[size] = goal
+                    pos[goal] = size
+                    size += 1
+                _a_up(heap, pos, pos[goal], hf, hg, goal)
+        pn = pe[n]
+        check = nb > 0 and ban_from[pn]
+        for j in range(indptr[n], indptr[n + 1]):
+            m = indices[j]
+            w = data[j]
+            if check:
+                key = pn * n_edges + pe[m]
+                k = np.searchsorted(banned, key)
+                if k < nb and banned[k] == key:
+                    continue
+            if use_avoid:
+                w *= 0.5 * (avoid[pn] + avoid[pe[m]])
+            c2 = g0 + w
+            if c2 < best[m]:
+                best[m] = c2
+                parent[m] = n
+                if pos[m] == -2:
+                    continue
+                h = hcache[m]
+                if h < 0.0:
+                    h = hcache[m] = _hypot(xy[m, 0] - gx, xy[m, 1] - gy)
+                hf[m], hg[m] = c2 + h, c2
+                if pos[m] < 0:
+                    heap[size] = m
+                    pos[m] = size
+                    size += 1
+                _a_up(heap, pos, pos[m], hf, hg, goal)
+    return np.empty(0, np.int64), False
+
+
+@njit(cache=True, inline="always")
+def _t_less(a: int, b: int, dist: np.ndarray) -> bool:
+    """Whether tree entry `a` pops before `b`: the lesser distance, then the greater node (scipy's queue order)."""
+    return dist[a] < dist[b] or dist[a] == dist[b] and a > b
+
+
+@njit(cache=True, nogil=True)
+def _tree_csr(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, g_nodes: np.ndarray, g_cost: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Shortest-path tree over the transposed step graph (`indptr`, `indices`, `data`) from a virtual goal node N whose
+    arcs reach `g_nodes` at `g_cost`: distances and predecessors (N + 1 each, the goal's own -9999), as scipy's
+    `dijkstra(graph, indices=N, return_predecessors=True)` returns them for that graph, to the bit. scipy (1.17) pushes
+    (-distance, node) on a priority queue on every strictly lower distance and pops the greatest pair first, skipping
+    pairs whose distance has since dropped: the pairs it acts on pop by least distance, then greatest node. Here each
+    node has one entry, lowered in place (an indexed heap), popped in that order; a popped node lowers its arcs' ends,
+    in their order, where that is strictly less."""
+    N = len(indptr) - 1
+    dist = np.full(N + 1, np.inf)
+    pred = np.full(N + 1, -9999, np.int32)
+    dist[N] = 0.0
+    pos = np.full(N, -1, np.int64)
+    heap = np.empty(N, np.int64)
+    size = 0
+    for k in range(len(g_nodes)):
+        # the goal node's arcs: it is the only entry at the start
+        v, nd = g_nodes[k], 0.0 + g_cost[k]
+        if not dist[v] > nd:
+            continue
+        dist[v] = nd
+        pred[v] = N
+        i = pos[v]
+        if i < 0:
+            i = size
+            size += 1
+        while i > 0:
+            p = (i - 1) >> 1
+            if not _t_less(v, heap[p], dist):
+                break
+            heap[i] = heap[p]
+            pos[heap[i]] = i
+            i = p
+        heap[i] = v
+        pos[v] = i
+    while size > 0:
+        v = heap[0]
+        size -= 1
+        if size > 0:
+            last = heap[size]
+            i = 0
+            while True:
+                c = 2 * i + 1
+                if c >= size:
+                    break
+                if c + 1 < size and _t_less(heap[c + 1], heap[c], dist):
+                    c += 1
+                if not _t_less(heap[c], last, dist):
+                    break
+                heap[i] = heap[c]
+                pos[heap[i]] = i
+                i = c
+            heap[i] = last
+            pos[last] = i
+        pos[v] = -1
+        d = dist[v]
+        for j in range(indptr[v], indptr[v + 1]):
+            w = indices[j]
+            nd = d + data[j]
+            if not dist[w] > nd:
+                continue
+            dist[w] = nd
+            pred[w] = v
+            i = pos[w]
+            if i < 0:
+                i = size
+                size += 1
+            while i > 0:
+                p = (i - 1) >> 1
+                if not _t_less(w, heap[p], dist):
+                    break
+                heap[i] = heap[p]
+                pos[heap[i]] = i
+                i = p
+            heap[i] = w
+            pos[w] = i
+    return dist, pred
+
+
+@njit(cache=True, parallel=True)
+def _weigh(base: np.ndarray, src: np.ndarray, dst: np.ndarray, s_edge: np.ndarray, slow: np.ndarray, order: np.ndarray, out: np.ndarray) -> None:
+    """Per step (in `order`, all in turn where it is empty) its weight under congestion: `base` times the mean slowdown
+    of its two ends' mesh edges, `base * 0.5 * (slow[a] + slow[b])` as numpy evaluates it."""
+    if len(order) == 0:
+        for i in prange(len(out)):
+            out[i] = base[i] * 0.5 * (slow[s_edge[src[i]]] + slow[s_edge[dst[i]]])
+    else:
+        for j in prange(len(out)):
+            i = order[j]
+            out[j] = base[i] * 0.5 * (slow[s_edge[src[i]]] + slow[s_edge[dst[i]]])
+
+
+@njit(cache=True, nogil=True)
+def _weigh_serial(base: np.ndarray, src: np.ndarray, dst: np.ndarray, s_edge: np.ndarray, slow: np.ndarray, order: np.ndarray, out: np.ndarray) -> None:
+    """`_weigh` in the order `order` on one thread and without the GIL, for a background thread (`Router._prefetch`)."""
+    for j in range(len(out)):
+        i = order[j]
+        out[j] = base[i] * 0.5 * (slow[s_edge[src[i]]] + slow[s_edge[dst[i]]])
+
+
+_POOLS: dict[str, ThreadPoolExecutor] = {}
+
+
+def workers() -> int:
+    """Threads for the router's background and search threads: as many as numba's."""
+    return max(1, numba.get_num_threads())
+
+
+def _pool(name: str = "trees") -> ThreadPoolExecutor:
+    """Threads for searches that run without the GIL, as many as numba's: "trees" builds trees ahead in the
+    background (`Router._prefetch`), "search" runs the searches of planning steps side by side (`run_steps`)."""
+    if name not in _POOLS:
+        _POOLS[name] = ThreadPoolExecutor(max_workers=workers(), thread_name_prefix=f"router-{name}")
+    return _POOLS[name]
+
+
+def run_steps(steps: Steps) -> object:
+    """Run a planning step to its end (`Steps`), the searches it hands out at once side by side."""
+    try:
+        jobs = next(steps)
+        while True:
+            jobs = steps.send(_run_jobs(jobs))
+    except StopIteration as stop:
+        return stop.value
+
+
+def _run_jobs(jobs: list[Callable[[], object]]) -> list:
+    """The results of `jobs`, run side by side on the search threads where there are several: they search without the
+    GIL (`_astar_csr`) and read nothing that changes meanwhile."""
+    if len(jobs) > 1:
+        return list(_pool("search").map(lambda job: job(), jobs))
+    return [job() for job in jobs]
+
+
+def together(*steps: Steps) -> Steps:
+    """Planning steps run side by side: each one advanced in turn to the searches it needs, all of those handed out at
+    once; returns their results in order. What a step does between its searches happens in the same order as without."""
+    out: list = [None] * len(steps)
+    live: dict[int, list] = {}
+    for i, step in enumerate(steps):
+        try:
+            live[i] = next(step)
+        except StopIteration as stop:
+            out[i] = stop.value
+    while live:
+        results = yield [job for jobs in live.values() for job in jobs]
+        k, ahead = 0, {}
+        for i, jobs in live.items():
+            try:
+                ahead[i] = steps[i].send(results[k : k + len(jobs)])
+            except StopIteration as stop:
+                out[i] = stop.value
+            k += len(jobs)
+        live = ahead
+    return out
+
+
+_WARM = False
+
+
+def _warm() -> None:
+    """Compile the search and weighing kernels on a toy graph, so the first plan of a run does not wait for them."""
+    global _WARM
+    if _WARM:
+        return
+    _WARM = True
+    indptr, indices, data = np.array([0, 1, 2], np.int64), np.array([1, 0], np.int64), np.ones(2)
+    xy, pe, one = np.zeros((2, 2)), np.array([0, 1], np.int64), np.array([0], np.int64)
+    _astar_csr(indptr, indices, data, xy, pe, 1.0, 0.0, one, np.zeros(1), one + 1, np.zeros(1), np.array([1], np.int64), 2, np.ones(2), True, 0)
+    _weigh(data, one, one, pe, np.ones(2), np.zeros(0, np.int64), np.empty(1))
+    _tree_csr(indptr, indices, data, one, np.zeros(1))
+    _weigh_serial(data, one, one, pe, np.ones(2), one, np.empty(1))
 
 
 class Router:
-    """Shortest paths with clearance radius over a Mesh. Corners keep comfort_radius where the passage allows."""
+    """Shortest paths with clearance radius over a Mesh. Corners keep comfort_radius where the passage allows.
 
-    def __init__(self, mesh: Mesh, radius: float, comfort_radius: float) -> None:
+    The search runs over crossing points sampled along the passable mesh edges (`PORTAL_STEP`), each step priced by its
+    length times the congestion at its ends and, with lanes (`set_lanes`), times `1 + lane_weight * wrong_side`: the
+    share of the body walking on the far side of its corridor's centre. Steps are directed, a lane costing nothing one
+    way and its full weight the other. The picked channel is funnelled through its passages, each narrowed to the side
+    of the walker's lane where its route crosses it there, so the taut path keeps the lane."""
+
+    def __init__(self, mesh: Mesh, radius: float, comfort_radius: float, lanes: LaneField | None = None, lane_weight: float = 0.0) -> None:
         if 2 * radius > mesh.reach:
             raise ValueError("radius above the width cap of this mesh")
         self.mesh = mesh
@@ -39,14 +508,70 @@ class Router:
         if comfort_radius > radius:
             gap = np.where(mesh.vertex_gap < mesh.reach, mesh.vertex_gap, np.inf)
             self._rho = np.clip(GAP_SHARE * gap, radius, comfort_radius)
-        self._mx, self._my = mesh.e_mid[:, 0].tolist(), mesh.e_mid[:, 1].tolist()
         self._trees: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
+        #: per goal of a cached tree its seeds (crossing points and costs), and how often its tree was asked for since
+        #: the weights last changed; the trees built ahead for the current weights (`_prefetch`)
+        self._seeds: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
+        self._uses: dict[tuple[float, float], int] = {}
+        self._ahead: tuple[Callable[[bool], np.ndarray], dict[tuple[float, float], tuple[np.ndarray, np.ndarray, Future]]] | None = None
         self._index, self._walls = mesh.index, mesh.con_edges
         self._blocked = np.zeros(0, np.int64)
         self._slow: np.ndarray | None = None
-        #: the graph's arcs, their order and neighbour slots, kept while only the congestion weights change
+        self._samples(lanes)
+        self._lane_data(lanes, lane_weight)
+        #: the graph's arcs, their base weights and the order of the transposed graph, kept while only the weights change
         self._topology: tuple[np.ndarray, ...] | None = None
+        #: the step weights of the forward and the transposed graph under the current congestion, weighed on first use
+        self._data: np.ndarray | None = None
+        self._t_data: np.ndarray | None = None
+        _warm()
         self._graph()
+
+    def _samples(self, frame: LaneField | None) -> None:
+        """Crossing points along every edge wide enough for the radius (blocked or not, so their ids stay fixed): every
+        `PORTAL_STEP` at most, and where the edge crosses a lane line of the corridor `frame` (distances from its centre
+        in whole steps of `PORTAL_STEP`, `_lane_lines`). A route that keeps its place across a corridor then passes
+        through crossing points exactly: points only on a uniform spacing make every crossing a little longer, most where
+        edges are dense (fans round many-sided pillars), and steer routes to where they are sparse (along walls)."""
+        mesh, r = self.mesh, self.r
+        E = len(mesh.ea)
+        wide = ~mesh.e_con & (mesh.e_len >= 2 * r - 1e-9)
+        span = np.where(wide, np.maximum(mesh.e_len - 2 * r, 0.0), 0.0)
+        cnt = np.where(wide, np.clip(np.ceil(span / PORTAL_STEP - 1e-9).astype(np.int64) + 1, 1, PORTAL_MAX), 0)
+        edge = np.repeat(np.arange(E), cnt)
+        k = _expand(np.zeros(E, np.int64), cnt)
+        c = cnt[edge]
+        along = np.where(c > 1, r + k * span[edge] / np.maximum(c - 1, 1), 0.5 * mesh.e_len[edge])
+        #: per crossing point its lane-line point (`_lane_lines`), -1 for one of the uniform ones
+        line = np.full(len(edge), -1, np.int64)
+        if frame is not None:
+            le, la = _lane_lines(mesh, frame)
+            keep = wide[le] & (la >= r) & (la <= mesh.e_len[le] - r)
+            lidx = np.flatnonzero(keep)
+            le, la = le[keep], la[keep]
+            # a uniform point next to a lane-line point gives way to it: off the line by even a few centimetres, a point
+            # makes every crossing of a dense fan longer
+            near = np.zeros(len(edge), dtype=bool)
+            if len(le):
+                ll = np.lexsort((la, le))
+                le, la, lidx = le[ll], la[ll], lidx[ll]
+                key = edge.astype(np.float64) * 1e6 + along
+                lkey = le.astype(np.float64) * 1e6 + la
+                pos = np.searchsorted(lkey, key)
+                for nb in (pos - 1, pos):
+                    ok = (nb >= 0) & (nb < len(lkey))
+                    nb_c = np.clip(nb, 0, max(len(lkey) - 1, 0))
+                    near |= ok & (le[nb_c] == edge) & (np.abs(la[nb_c] - along) < LANE_LINE_MERGE)
+            edge, along = np.concatenate([edge[~near], le]), np.concatenate([along[~near], la])
+            line = np.concatenate([line[~near], lidx])
+            order = np.lexsort((along, edge))
+            edge, along, line = edge[order], along[order], line[order]
+            cnt = np.bincount(edge, minlength=E)
+        ptr = np.zeros(E + 1, np.int64)
+        np.cumsum(cnt, out=ptr[1:])
+        t = along / np.maximum(mesh.e_len[edge], TOL)
+        self._s_edge, self._s_t, self._s_cnt, self._s_ptr, self._s_line, self._s_frame = edge, t, cnt, ptr, line, frame
+        self._xy = mesh.P[mesh.ea[edge]] + t[:, None] * (mesh.P[mesh.eb[edge]] - mesh.P[mesh.ea[edge]])
 
     def set_blocked(self, edges: np.ndarray) -> None:
         """Treat exactly these free mesh edges as walls."""
@@ -56,62 +581,162 @@ class Router:
         if len(self._blocked):
             self._walls = np.vstack([mesh.con_edges, np.column_stack([mesh.ea[self._blocked], mesh.eb[self._blocked]])])
             self._index = SegIndex(mesh.P[self._walls[:, 0]], mesh.P[self._walls[:, 1]])
-        self._trees.clear()
+        self._forget_trees()
         self._topology = None
         self._graph()
 
     def set_congestion(self, slowdown: np.ndarray | None) -> None:
         """Weigh each step through the mesh by how much slower walkers move at its ends: `slowdown` per mesh edge (1 at
-        free flow), an arc costing its length times the mean of its two edges'. None restores plain lengths."""
-        self._slow = None if slowdown is None else np.maximum(np.asarray(slowdown, dtype=np.float64), 1.0)
+        free flow), a step costing its length times the mean of its two edges'. None restores plain lengths. The steps
+        are weighed again only when a search needs them (`_weights`), and the cached trees stay where nothing changed."""
+        slow = None if slowdown is None else np.maximum(np.asarray(slowdown, dtype=np.float64), 1.0)
+        if slow is None and self._slow is None or slow is not None and self._slow is not None and np.array_equal(slow, self._slow):
+            return
+        self._slow = slow
+        want = {key: self._seeds[key] for key, n in self._uses.items() if n >= PREFETCH_USES and key in self._seeds}
+        self._forget_trees()
+        self._data = self._t_data = None
+        if want and slow is not None and self._topology is not None:
+            self._prefetch(list(want), list(want.values()))
+
+    def _forget_trees(self) -> None:
+        """Drop the cached trees, the record of their use and the trees being built ahead: the weights changed."""
         self._trees.clear()
+        self._seeds, self._uses = {}, {}
+        if self._ahead is not None:
+            for _, _, job in self._ahead[1].values():
+                job.cancel()
+            self._ahead = None
+
+    def _prefetch(self, keys: list[tuple[float, float]], seeds: list[tuple[np.ndarray, np.ndarray]]) -> None:
+        """Build the trees of these goals for the new weights in background threads, while the sim goes on: the
+        targets of many walkers (`PREFETCH_USES`), whose trees the next plans would otherwise build one by one in the
+        tick. `_tree` takes a finished one, waits for one being built and builds one not yet started itself. Which trees
+        are cached (`_trees`, which `plan` looks at) does not change, nor any tree: routes are the same whenever, and on
+        how many threads, the trees are built."""
+        assert self._topology is not None and self._slow is not None
+        src, dst, base, t_order = self._topology
+        slow, s_edge, t_indptr, t_indices = self._slow, self._s_edge, self._t_indptr, self._t_indices
+        lock, box = threading.Lock(), []
+
+        def weights(here: bool = False) -> np.ndarray:
+            # the transposed weights, weighed once by whoever needs them first (`here`: the sim's thread, on all cores)
+            with lock:
+                if not box:
+                    out = np.empty(len(base))
+                    (_weigh if here else _weigh_serial)(base, src, dst, s_edge, slow, t_order, out)
+                    box.append(out)
+                return box[0]
+
+        def build(gn: np.ndarray, gc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            return _tree_csr(t_indptr, t_indices, weights(), gn, gc)
+
+        pool = _pool()
+        self._ahead = (weights, {key: (gn, gc, pool.submit(build, gn, gc)) for key, (gn, gc) in zip(keys, seeds, strict=True)})
+
+    def set_lanes(self, lanes: LaneField | None, weight: float) -> None:
+        """Keep the lanes of `lanes`, a step on the far side of its corridor's centre costing `1 + weight` times its
+        length (`wrong_side` of the body); None or a zero weight drops them."""
+        self._samples(lanes)
+        self._lane_data(lanes, weight)
+        self._forget_trees()
+        self._topology = None
         self._graph()
+
+    def _lane_data(self, lanes: LaneField | None, weight: float) -> None:
+        """The crossing points' corridor offsets and their wrong-side shares crossing each edge either way."""
+        on = lanes is not None and weight > 0.0
+        self._lanes: LaneField | None = lanes if on else None
+        self._lane_weight = weight if on else 0.0
+        self._lane_g: np.ndarray | None = None
+        self._lane_t: np.ndarray | None = None
+        self._lane_w: np.ndarray | None = None
+        self._wrong_l = self._wrong_r = np.zeros(len(self._s_edge))
+        if self._lanes is None:
+            return
+        # the lane-line points' offsets are the mesh's (`_lane_line_offsets`), only the uniform ones are the router's own
+        g, t, w = np.zeros((len(self._xy), 2)), np.zeros((len(self._xy), 2)), np.zeros(len(self._xy))
+        line = self._s_line if self._s_frame is self._lanes else np.full(len(self._xy), -1, np.int64)
+        own = line < 0
+        g[own], t[own], w[own] = self._lanes.offsets(self._xy[own])
+        if not own.all():
+            lg, lt, lw = _lane_line_offsets(self.mesh, self._lanes)
+            on = line[~own]
+            g[~own], t[~own], w[~own] = lg[on], lt[on], lw[on]
+        self._lane_g, self._lane_t, self._lane_w = g, t, w
+        # crossing an edge with its first vertex on the left: the walker heads along the edge turned a quarter left
+        mesh, e = self.mesh, self._s_edge
+        along = mesh.P[mesh.eb[e]] - mesh.P[mesh.ea[e]]
+        head = np.column_stack([-along[:, 1], along[:, 0]]) / np.maximum(np.hypot(along[:, 0], along[:, 1]), TOL)[:, None]
+        nodes = np.arange(len(e))
+        self._wrong_l, self._wrong_r = self._wrong(nodes, head), self._wrong(nodes, -head)
 
     def clearance(self, pts: np.ndarray) -> np.ndarray:
         """Exact distance to the nearest wall, inf beyond the comfort radius."""
         return self._index.point_clearance(np.atleast_2d(np.asarray(pts, dtype=np.float64)), self.comfort)
 
+    def _wrong(self, nodes: np.ndarray, d: np.ndarray) -> np.ndarray:
+        """`wrong_side` of a body at sample `nodes` walking along unit directions `d`; zeros without lanes."""
+        if self._lanes is None or self._lane_g is None or self._lane_t is None or self._lane_w is None:
+            return np.zeros(len(nodes))
+        return self._lanes.wrong_side(self._lane_g[nodes], self._lane_t[nodes], self._lane_w[nodes], d, self.r)
+
     def _graph(self) -> None:
-        """The arc graph over the mesh edges, weighted by the congestion. Its arcs, their order, the neighbour slots and
-        the components depend only on the radius and the blocked edges (`_topology`): a congestion update (every
-        `congestion_interval` on every router) only weighs the arcs again."""
+        """The step graph over the crossing points, weighted by length, congestion and lanes. Its steps, their order,
+        the lane factors and the components depend only on the radius, the blocked edges and the lanes (`_topology`): a
+        congestion update (every `congestion_interval` on every router) only weighs them again (`_weights`)."""
         mesh = self.mesh
-        E = len(mesh.ea)
-        reweigh = self._topology is not None
-        if self._topology is None:
-            self._open = ~mesh.e_con & (mesh.e_len >= 2 * self.r - 1e-9)
-            self._open[self._blocked] = False
-            m = (mesh.arc_w >= 2 * self.r - 1e-9) & self._open[mesh.arc_a] & self._open[mesh.arc_b]
-            a, b = mesh.arc_a[m], mesh.arc_b[m]
-            src, dst = np.concatenate([a, b]), np.concatenate([b, a])
-            order = np.argsort(src, kind="stable")
-            src, dst = src[order], dst[order]
-            indptr = np.searchsorted(src, np.arange(E + 1))
-            rank = np.arange(len(src)) - indptr[src]
-            nbr = np.full((E, 4), -1, np.int64)
-            nbr[src, rank] = dst
-            c = mesh.arc_c[m]
-            cst = np.concatenate([c, c])[order]
-            _, comp = connected_components(csr_matrix((cst, dst, indptr), shape=(E, E)), directed=False)
-            self._topology = (m, a, b, order, src, rank)
-            self._indptr, self._indices, self._comp = indptr, dst, comp
-            self._nbr = nbr.tolist()
-        m, a, b, order, src, rank = self._topology
-        c = mesh.arc_c[m]
-        if self._slow is not None:
-            c = c * 0.5 * (self._slow[a] + self._slow[b])
-        cst = np.concatenate([c, c])[order]
-        if reweigh:
-            # a congestion update: only the arcs whose weight changed (those near walkers) are written into the A* rows
-            changed = np.flatnonzero(cst != self._data)
-            for i, j, w in zip(src[changed].tolist(), rank[changed].tolist(), cst[changed].tolist(), strict=True):
-                self._cst[i][j] = w
-            self._data = cst
+        N = len(self._s_edge)
+        self._data = self._t_data = None
+        if self._topology is not None:
             return
-        nc = np.zeros((E, 4))
-        nc[src, rank] = cst
-        self._data = cst
-        self._cst = nc.tolist()
+        self._open = ~mesh.e_con & (mesh.e_len >= 2 * self.r - 1e-9)
+        self._open[self._blocked] = False
+        m = (mesh.arc_w >= 2 * self.r - 1e-9) & self._open[mesh.arc_a] & self._open[mesh.arc_b]
+        a, b = mesh.arc_a[m], mesh.arc_b[m]
+        na, nb = self._s_cnt[a], self._s_cnt[b]
+        pairs = na * nb
+        arc = np.repeat(np.arange(len(a)), pairs)
+        loc = _expand(np.zeros(len(a), np.int64), pairs)
+        ia = self._s_ptr[a][arc] + loc // nb[arc]
+        ib = self._s_ptr[b][arc] + loc % nb[arc]
+        src, dst = np.concatenate([ia, ib]), np.concatenate([ib, ia])
+        order, indptr = _stable_order(src, N)
+        src, dst = src[order], dst[order]
+        # a step's lane share: the mean of its two ends' along its direction (`LaneField.wrong_side`)
+        if self._lanes is not None and self._lane_g is not None and self._lane_t is not None and self._lane_w is not None:
+            g, t, w, side = self._lane_g, self._lane_t, self._lane_w, self._lanes.side
+        else:
+            g, t, w, side = np.zeros((N, 2)), np.zeros((N, 2)), np.zeros(N), 1.0
+        base = np.empty(len(src))
+        _step_costs(self._xy, src, dst, g, t, w, side, self.r, self._lane_weight, TOL, base)
+        _, comp = connected_components(csr_matrix((np.ones(len(src)), dst, indptr), shape=(N, N)), directed=False)
+        t_order, t_indptr = _stable_order(dst, N)
+        self._topology = (src, dst, base, t_order)
+        self._indptr, self._indices, self._comp = indptr, dst, comp
+        self._t_indptr, self._t_indices = t_indptr, src[t_order]
+
+    def _weights(self, transposed: bool = False) -> np.ndarray:
+        """The step weights under the current congestion, in the order of the forward graph (`_indptr`, `_indices`) or
+        of the transposed one (`_t_indptr`, `_t_indices`), weighed on first use after a change."""
+        hit = self._t_data if transposed else self._data
+        if hit is not None:
+            return hit
+        if transposed and self._ahead is not None:
+            hit = self._t_data = self._ahead[0](True)
+            return hit
+        assert self._topology is not None
+        src, dst, base, t_order = self._topology
+        if self._slow is None:
+            hit = base[t_order] if transposed else base
+        else:
+            hit = np.empty(len(base))
+            _weigh(base, src, dst, self._s_edge, self._slow, t_order if transposed else np.zeros(0, np.int64), hit)
+        if transposed:
+            self._t_data = hit
+        else:
+            self._data = hit
+        return hit
 
     def _seg_clear(self, A: np.ndarray, B: np.ndarray, owner: np.ndarray, n_owner: int, pad: float) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, int, float] | None]:
         """Exact min wall distance per owner for path segments A->B (inf where nothing is within pad)."""
@@ -151,14 +776,16 @@ class Router:
         side = -1 if _cross(p1 - p0, P[vid] - q) > 0 else 1
         return dict(q=q, vid=vid, side=side)
 
-    def _events(self, ch: list[int] | np.ndarray, ts: int, tg: int) -> tuple[dict | None, int | None]:
-        """Channel as funnel events. On a channel that turns back on itself returns (None, portal index to ban)."""
+    def _events(self, path: list[int] | np.ndarray, ts: int, tg: int) -> tuple[dict | None, int | None]:
+        """The channel of a crossing-point path as funnel events, its passages narrowed to the path's lanes (`_narrow`).
+        On a channel that turns back on itself returns (None, portal index to ban)."""
         mesh = self.mesh
-        ch = np.asarray(ch, dtype=np.int64)
+        nodes = np.asarray(path, dtype=np.int64)
+        ch = self._s_edge[nodes] if len(nodes) else nodes
         if not len(ch):
             if ts != tg:
                 return None, 0
-            return dict(sides=[], ids=[], xs=[], ys=[], forced=[], portal=[], L=ch, R=ch, tris=np.array([ts]), ch=ch), None
+            return dict(sides=[], ids=[], xs=[], ys=[], forced=[], virt=[], portal=[], L=ch, R=ch, tris=np.array([ts]), ch=ch), None
         t0, t1 = mesh.e_t0[ch], mesh.e_t1[ch]
         leave = np.empty(len(ch), np.int64)
         leave[0] = ts
@@ -181,13 +808,58 @@ class Router:
             xs=xy[:, 0].tolist(),
             ys=xy[:, 1].tolist(),
             forced=[False] * (2 * k),
+            virt=[False] * (2 * k),
             portal=np.repeat(np.arange(1, k + 1), 2).tolist(),
             L=Lv,
             R=Rv,
             tris=np.concatenate([[ts], enter]),
             ch=ch,
         )
+        if self._lanes is not None:
+            self._narrow(ev, nodes)
         return ev, None
+
+    def _narrow(self, ev: dict, nodes: np.ndarray) -> None:
+        """Narrow each passage of a channel to the crossing points no further on the wrong side of the lane than the one
+        its route crosses at (`_wrong_l`/`_wrong_r` for the walker crossing with the edge's first vertex on its left/right),
+        a passage end moved into the passage becoming a point corner (`virt`, no clearance disc: it is not a wall)."""
+        mesh = self.mesh
+        ch = ev["ch"]
+        k = len(ch)
+        cnt, ptr = self._s_cnt[ch], self._s_ptr[ch]
+        a_left = ev["L"] == mesh.ea[ch]
+        rep = np.repeat(np.arange(k), cnt)
+        loc = _expand(np.zeros(k, np.int64), cnt)  # position from the passage's left end
+        node = ptr[rep] + np.where(a_left[rep], loc, cnt[rep] - 1 - loc)
+        wrong = np.where(a_left[rep], self._wrong_l[node], self._wrong_r[node])
+        thr = np.where(a_left, self._wrong_l[nodes], self._wrong_r[nodes]) + 1e-9
+        allowed = wrong <= thr[rep]
+        lo = np.full(k, np.iinfo(np.int64).max)
+        hi = np.full(k, -1)
+        np.minimum.at(lo, rep[allowed], loc[allowed])
+        np.maximum.at(hi, rep[allowed], loc[allowed])
+        start = np.zeros(k, np.int64)
+        np.cumsum(cnt[:-1], out=start[1:])
+        cand: list[tuple[int, int, np.ndarray]] = []
+        for j in np.flatnonzero((lo > 0) | (hi < cnt - 1)).tolist():
+            for end, edge_side in ((int(lo[j]), 0), (int(hi[j]), 1)):
+                out = end - 1 if edge_side == 0 else end + 1
+                if out < 0 or out >= cnt[j]:
+                    continue
+                fa, fo = start[j] + end, start[j] + out
+                wa, wo = float(wrong[fa]), float(wrong[fo])
+                f = (float(thr[j]) - wa) / (wo - wa) if wo > wa else 0.0
+                cand.append((2 * j + edge_side, int(node[fa]), self._xy[node[fa]] + min(max(f, 0.0), 1.0) * (self._xy[node[fo]] - self._xy[node[fa]])))
+        if not cand:
+            return
+        # a moved end keeps the radius from every wall (not only from its passage's ends), else the passage stays whole
+        clear = self._index.point_clearance(np.array([c[2] for c in cand]), self.r) >= self.r - 1e-9
+        xs, ys, ids, virt = ev["xs"], ev["ys"], ev["ids"], ev["virt"]
+        for (e, nd, p), ok in zip(cand, clear.tolist(), strict=True):
+            if ok:
+                xs[e], ys[e] = float(p[0]), float(p[1])
+                ids[e] = -2 - nd
+                virt[e] = True
 
     def _locate(self, ev: dict, q: np.ndarray) -> int:
         """Index of the channel triangle holding q, else the one after the nearest portal."""
@@ -198,12 +870,19 @@ class Router:
         return int(np.argmin(np.hypot(*(self.mesh.e_mid[ev["ch"]] - q).T)))
 
     def _insert(self, ev: dict, viol: dict) -> bool:
-        """Add an off-channel vertex whose circle intrudes into the channel as an extra funnel event."""
+        """Add an off-channel vertex whose circle intrudes into the channel as an extra funnel event. A channel vertex a
+        lane moved its passage ends off (`virt`) takes them back first: lanes yield to the walls' clearance."""
         P, V = self.mesh.P, self.mesh.V
         vid = viol["vid"]
         if vid is None:
             return False
         side = viol["side"]
+        real = ev["L"] if side == -1 else ev["R"]
+        moved = [e for e, (pj, sd, v) in enumerate(zip(ev["portal"], ev["sides"], ev["virt"], strict=True)) if v and sd == side and real[pj - 1] == vid]
+        if moved:
+            for e in moved:
+                ev["xs"][e], ev["ys"][e], ev["ids"][e], ev["virt"][e] = float(P[vid][0]), float(P[vid][1]), int(vid), False
+            return True
         if vid in ev["ids"]:
             for e, (i, sd) in enumerate(zip(ev["ids"], ev["sides"], strict=False)):
                 if i == vid and sd == side:
@@ -239,13 +918,14 @@ class Router:
         ev["ys"].insert(pos, float(w[1]))
         ev["portal"].insert(pos, best)
         ev["forced"].insert(pos, False)
+        ev["virt"].insert(pos, False)
         return True
 
     def _pull(self, s: np.ndarray, g: np.ndarray, ev: dict) -> np.ndarray:
-        return polyline(funnel(s, g, ev["sides"], ev["ids"], ev["xs"], ev["ys"], ev["forced"], [self.r] * len(ev["sides"])))
+        return polyline(funnel(s, g, ev["sides"], ev["ids"], ev["xs"], ev["ys"], ev["forced"], [0.0 if v else self.r for v in ev["virt"]]))
 
     def _radii(self, s: np.ndarray, g: np.ndarray, ev: dict) -> np.ndarray:
-        """Comfort radius per event: the two ends of a portal share its length, terminals stay outside, no disc swallows its chain neighbour."""
+        """Comfort radius per event: the two ends of a portal share its length, terminals stay outside, no disc swallows its chain neighbour; a passage end moved by a lane (`virt`) keeps none."""
         ends = np.stack([ev["L"], ev["R"]])
         v = self.mesh.P[ends]
         x, y = v[..., 0], v[..., 1]
@@ -258,7 +938,9 @@ class Router:
         run = np.zeros_like(rho)
         np.cumsum(SLOPE * np.hypot(np.diff(x, axis=1), np.diff(y, axis=1)), axis=1, out=run[:, 1:])
         rho = np.minimum(run + np.minimum.accumulate(rho - run, axis=1), np.minimum.accumulate((rho + run)[:, ::-1], axis=1)[:, ::-1] - run)
-        return rho.T.ravel()
+        out = rho.T.ravel()
+        out[np.asarray(ev["virt"], dtype=bool)] = 0.0
+        return out
 
     def _comfort_pull(self, s: np.ndarray, g: np.ndarray, ev: dict) -> np.ndarray | None:
         """Pull with per-corner comfort radii, unverified. None when the funnel degenerates or ev carries inserted events."""
@@ -281,63 +963,73 @@ class Router:
             if not self._insert(ev, viol):
                 break
         assert viol is not None
+        if any(ev["virt"]):
+            # the lanes narrowed the channel past what its walls leave: walk it whole (lanes yield to clearance)
+            return self._string_pull(s, g, self._unnarrowed(ev), first=None)
         return None, self._locate(ev, viol["q"])
 
-    def _terminals(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Validity, triangle and usable edge nodes (n,3) with costs for query points."""
+    def _unnarrowed(self, ev: dict) -> dict:
+        """The plain events of `ev`'s channel: every passage end on its wall vertex, nothing inserted."""
+        P, k = self.mesh.P, len(ev["ch"])
+        real = np.column_stack([ev["L"], ev["R"]]).ravel()
+        return dict(ev, sides=[-1, 1] * k, ids=real.tolist(), xs=P[real, 0].tolist(), ys=P[real, 1].tolist(), forced=[False] * (2 * k), virt=[False] * (2 * k), portal=np.repeat(np.arange(1, k + 1), 2).tolist())
+
+    def _terminals(self, pts: np.ndarray, goal: np.ndarray | bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Validity, triangle and the crossing points of its passable edges (n, K) with their costs for query points,
+        unused slots -1 at inf: the straight leg's length, with lanes priced like a step (from the point to the crossing
+        point, or from it to the point where `goal` marks the point a goal)."""
         mesh = self.mesh
         pts = np.atleast_2d(pts)
+        n = len(pts)
         t = mesh.tri.find_simplex(pts).astype(np.int64)
         ok = (t >= 0) & (self._index.point_clearance(pts, self.r) >= self.r - 1e-9)
-        nodes = mesh.he[np.maximum(t, 0)]
-        use = ok[:, None] & self._open[nodes]
-        reach = np.hypot(mesh.e_mid[nodes, 0] - pts[:, None, 0], mesh.e_mid[nodes, 1] - pts[:, None, 1])
-        return ok, t, nodes, np.where(use, reach, np.inf)
+        edges = mesh.he[np.maximum(t, 0)]
+        cnt = np.where(ok[:, None] & self._open[edges], self._s_cnt[edges], 0)
+        tot = cnt.sum(1)
+        width = max(int(tot.max(initial=0)), 1)
+        nodes = np.full((n, width), -1, np.int64)
+        cost = np.full((n, width), np.inf)
+        if tot.any():
+            flat = cnt.ravel()
+            row = np.repeat(np.repeat(np.arange(n), 3), flat)
+            node = np.repeat(self._s_ptr[edges.ravel()], flat) + _expand(np.zeros(len(flat), np.int64), flat)
+            col = _expand(np.zeros(n, np.int64), tot)
+            nodes[row, col] = node
+            leg = self._xy[node] - pts[row]
+            length = np.hypot(leg[:, 0], leg[:, 1])
+            if self._lanes is not None:
+                into = np.broadcast_to(np.asarray(goal, dtype=bool), (n,))[row]
+                unit = np.where(into[:, None], -1.0, 1.0) * leg / np.maximum(length, TOL)[:, None]
+                g, tt, w = self._lanes.offsets(pts)
+                here = self._lanes.wrong_side(g[row], tt[row], w[row], unit, self.r)
+                length = length * (1.0 + self._lane_weight * 0.5 * (here + self._wrong(node, unit)))
+            cost[row, col] = length
+        return ok, t, nodes, cost
 
-    def _astar(self, g: np.ndarray, snodes: dict[int, float], gnodes: dict[int, float], banned: set[tuple[int, int]] | None, cap: int = 0) -> list[int] | None:
-        nbr, cst, mx, my = self._nbr, self._cst, self._mx, self._my
-        gx, gy = float(g[0]), float(g[1])
-        best, parent, closed, heap = {}, {}, set(), []
-        for n, c in snodes.items():
-            best[n] = c
-            parent[n] = None
-            heapq.heappush(heap, (c + math.hypot(mx[n] - gx, my[n] - gy), c, n))
-        while heap:
-            _, gc, n = heapq.heappop(heap)
-            if n == -1:
-                out = []
-                n = parent[-1]
-                while n is not None:
-                    out.append(n)
-                    n = parent[n]
-                return out[::-1]
-            if n in closed:
-                continue
-            closed.add(n)
-            if cap and len(closed) > cap:
-                return None
-            if n in gnodes:
-                c2 = gc + gnodes[n]
-                if c2 < best.get(-1, math.inf):
-                    best[-1] = c2
-                    parent[-1] = n
-                    heapq.heappush(heap, (c2, c2, -1))
-            row, crow = nbr[n], cst[n]
-            for j in range(4):
-                m = row[j]
-                if m < 0:
-                    break
-                if banned and (n, m) in banned:
-                    continue
-                c2 = gc + crow[j]
-                if c2 < best.get(m, math.inf):
-                    best[m] = c2
-                    parent[m] = n
-                    heapq.heappush(heap, (c2 + math.hypot(mx[m] - gx, my[m] - gy), c2, m))
-        return None
+    def _astar(self, g: np.ndarray, snodes: dict[int, float], gnodes: dict[int, float], banned: set[tuple[int, int]] | None, cap: int = 0, avoid: dict[int, float] | None = None) -> list[int] | None:
+        """A* over the step graph from the start crossing points (at their costs) to `g` (reached from `gnodes` at
+        theirs), without the steps between `banned` mesh edge pairs and with `avoid` pricing mesh edges up (`plan`);
+        None where no path or none within `cap` closed points (0: no cap). Runs in `_astar_csr`."""
+        path, found = _astar_csr(*self._astar_args(g, snodes, gnodes, banned, cap, avoid))
+        return path.tolist() if found else None
 
-    def _route(self, s: np.ndarray, g: np.ndarray, ts: int, tg: int, snodes: dict[int, float], gnodes: dict[int, float], ch: list[int] | None = None) -> Route | None:
-        """String-pull a channel. On an unrepairable violation ban the offending traversal and search again."""
+    def _astar_args(self, g: np.ndarray, snodes: dict[int, float], gnodes: dict[int, float], banned: set[tuple[int, int]] | None, cap: int = 0, avoid: dict[int, float] | None = None) -> tuple:
+        """The arguments of `_astar_csr` for `_astar`'s."""
+        E = len(self.mesh.ea)
+        sn = np.fromiter(snodes.keys(), np.int64, len(snodes))
+        sc = np.fromiter(snodes.values(), np.float64, len(snodes))
+        gn = np.fromiter(gnodes.keys(), np.int64, len(gnodes))
+        gc = np.fromiter(gnodes.values(), np.float64, len(gnodes))
+        keys = np.unique(np.array([a * E + b for a, b in banned], dtype=np.int64)) if banned else np.zeros(0, np.int64)
+        price = np.ones(0)
+        if avoid:
+            price = np.ones(E)
+            price[np.fromiter(avoid.keys(), np.int64, len(avoid))] = np.fromiter(avoid.values(), np.float64, len(avoid))
+        return (self._indptr, self._indices, self._weights(), self._xy, self._s_edge, float(g[0]), float(g[1]), sn, sc, gn, gc, keys, E, price, bool(avoid), int(cap))
+
+    def _route(self, s: np.ndarray, g: np.ndarray, ts: int, tg: int, snodes: dict[int, float], gnodes: dict[int, float], path: list[int] | None = None, avoid: dict[int, float] | None = None) -> Route | None:
+        """String-pull the channel of a crossing-point path. On an unrepairable violation ban the offending traversal and
+        search again."""
         comp = self._comp
         gcomp = {int(comp[n]) for n in gnodes}
         snodes = {n: c for n, c in snodes.items() if int(comp[n]) in gcomp}
@@ -345,49 +1037,63 @@ class Router:
         for _ in range(MAX_RESEARCH + 1):
             if not snodes or not gnodes:
                 return None
-            if ch is None:
-                ch = self._astar(g, snodes, gnodes, banned)
-            if ch is None:
+            if path is None:
+                path = self._astar(g, snodes, gnodes, banned, avoid=avoid)
+            if path is None:
                 return None
-            ev, hint = self._events(ch, ts, tg)
+            ev, hint = self._events(path, ts, tg)
             if ev is not None:
                 poly, hint = self._string_pull(s, g, ev)
                 if poly is not None:
                     return poly, ev["ch"]
-            if len(ch) == 1 and ts == tg:
+            if len(path) == 1 and ts == tg:
                 return None
             assert hint is not None
             if hint <= 0:
-                snodes.pop(ch[0], None)
-            elif hint >= len(ch):
-                gnodes.pop(ch[-1], None)
+                snodes.pop(path[0], None)
+            elif hint >= len(path):
+                gnodes.pop(path[-1], None)
             else:
-                banned.add((ch[hint - 1], ch[hint]))
-                banned.add((ch[hint], ch[hint - 1]))
-            ch = None
+                a, b = int(self._s_edge[path[hint - 1]]), int(self._s_edge[path[hint]])
+                banned.add((a, b))
+                banned.add((b, a))
+            path = None
         return None
 
     def _tree(self, g: np.ndarray, gnodes: np.ndarray, gcost: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Shortest-path tree towards goal g over the edge graph, cached per goal."""
+        """Shortest-path tree towards goal g over the step graph, searched backwards along the directed steps, cached per
+        goal: the predecessor of a crossing point is the next one on its way to g."""
         key = (float(g[0]), float(g[1]))
+        self._uses[key] = self._uses.get(key, 0) + 1
         hit = self._trees.pop(key, None)
         if hit is None:
-            E = len(self.mesh.ea)
-            gm = np.isfinite(gcost)
-            indptr = np.append(self._indptr, self._indptr[-1] + gm.sum())
-            graph = csr_matrix((np.append(self._data, gcost[gm]), np.append(self._indices, gnodes[gm]), indptr), shape=(E + 1, E + 1))
-            hit = dijkstra(graph, directed=True, indices=E, return_predecessors=True)
+            gm = (gnodes >= 0) & np.isfinite(gcost)
+            gn, gc = np.ascontiguousarray(gnodes[gm], dtype=np.int64), np.ascontiguousarray(gcost[gm], dtype=np.float64)
+            hit = self._built_ahead(key, gn, gc)
+            if hit is None:
+                hit = _tree_csr(self._t_indptr, self._t_indices, self._weights(transposed=True), gn, gc)
             if len(self._trees) >= TREE_CACHE:
-                self._trees.pop(next(iter(self._trees)))
+                old = next(iter(self._trees))
+                self._trees.pop(old)
+                self._seeds.pop(old, None)
+            self._seeds[key] = (gn, gc)
         self._trees[key] = hit
         return hit
 
+    def _built_ahead(self, key: tuple[float, float], gn: np.ndarray, gc: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        """The tree of goal `key` from `_prefetch` (waiting while it is built), None where none is under way for these
+        seeds or it has not started (`_tree` builds it then)."""
+        hit = None if self._ahead is None else self._ahead[1].pop(key, None)
+        if hit is None or not (np.array_equal(hit[0], gn) and np.array_equal(hit[1], gc)) or hit[2].cancel():
+            return None
+        return hit[2].result()
+
     def _walk(self, pred: np.ndarray, first: int) -> list[int]:
-        ch, m, E = [], int(first), len(self.mesh.ea)
-        while m != E:
-            ch.append(m)
+        path, m, N = [], int(first), len(self._s_edge)
+        while m != N:
+            path.append(m)
             m = int(pred[m])
-        return ch
+        return path
 
     def snap(self, p: np.ndarray) -> np.ndarray | None:
         """p itself when it keeps the radius, else p pushed off the nearest walls, None when that fails."""
@@ -410,7 +1116,8 @@ class Router:
         if not ok[0] or not use.any():
             return None
         mesh = self.mesh
-        e = np.nonzero(np.isin(self._comp, self._comp[nodes[0][use]]) & self._open)[0]
+        e = np.unique(self._s_edge[np.isin(self._comp, self._comp[nodes[0][use]])])
+        e = e[self._open[e]]
         tris = np.unique(np.concatenate([mesh.e_t0[e], mesh.e_t1[e], t]))
         V = mesh.P[mesh.V[tris[tris >= 0]]]
         A, D = V, V[:, [1, 2, 0]] - V
@@ -426,7 +1133,7 @@ class Router:
         return best
 
     def components(self, pts: np.ndarray) -> list[frozenset[int]]:
-        """Edge graph components each point enters after a snap, empty when it is walled in or off the mesh."""
+        """Step graph components each point enters after a snap, empty when it is walled in or off the mesh."""
         pts = np.atleast_2d(np.asarray(pts, dtype=np.float64)).copy()
         for i in np.nonzero(self.clearance(pts) < self.r)[0]:
             q = self.snap(pts[i])
@@ -442,35 +1149,104 @@ class Router:
         clear, _ = self._seg_clear(A, B, np.arange(n), n, self.comfort)
         return clear >= self.comfort - VERIFY_EPS
 
-    def plan(self, start: np.ndarray, goal: np.ndarray, try_line_of_sight: bool = True) -> Route | None:
-        s, g = np.asarray(start, dtype=np.float64), np.asarray(goal, dtype=np.float64)
-        ok, t, nodes, cost = self._terminals(np.array([s, g]))
-        if not ok.all():
-            return None
-        none = np.zeros(0, np.int64)
-        if try_line_of_sight and self.line_of_sight(s[None], g[None])[0]:
-            return np.array([s, g]), none
-        if t[0] == t[1]:
-            ev, _ = self._events([], int(t[0]), int(t[1]))
-            assert ev is not None
-            poly, _ = self._string_pull(s, g, ev)
-            if poly is not None:
-                return poly, none
-        snodes = {int(n): float(c) for n, c in zip(nodes[0], cost[0], strict=False) if np.isfinite(c)}
-        gnodes = {int(n): float(c) for n, c in zip(nodes[1], cost[1], strict=False) if np.isfinite(c)}
-        comp = self._comp
-        if not {int(comp[n]) for n in snodes} & {int(comp[n]) for n in gnodes}:
-            return None
-        ch = None
-        if (float(g[0]), float(g[1])) not in self._trees:
-            ch = self._astar(g, snodes, gnodes, None, cap=ASTAR_CAP)
-        if ch is None:
-            dist, pred = self._tree(g, nodes[1], cost[1])
-            total = cost[0] + dist[nodes[0]]
-            if not np.isfinite(total).any():
+    def lane_sight(self, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        """Per segment A->B: walked straight it keeps at most `LANE_SIGHT_SHARE` of the body on the far side of its
+        lane (all True without lanes), so a sight line is the route only where the search would not leave it."""
+        A, B = np.atleast_2d(A), np.atleast_2d(B)
+        ok = np.ones(len(A), dtype=bool)
+        if self._lanes is None or not len(A):
+            return ok
+        step = B - A
+        ln = np.hypot(step[:, 0], step[:, 1])
+        cnt = np.maximum(np.ceil(ln / LANE_SIGHT_STEP).astype(np.int64), 1) + 1
+        seg = np.repeat(np.arange(len(A)), cnt)
+        f = _expand(np.zeros(len(A), np.int64), cnt) / (cnt[seg] - 1)
+        pts = A[seg] + f[:, None] * step[seg]
+        g, t, w = self._lanes.offsets(pts)
+        unit = step / np.maximum(ln, TOL)[:, None]
+        wrong = self._lanes.wrong_side(g, t, w, unit[seg], self.r)
+        worst = np.zeros(len(A))
+        np.maximum.at(worst, seg, wrong)
+        return worst <= LANE_SIGHT_SHARE
+
+    def _sight(self, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        """Per segment A->B: a usable route on its own, clear of the walls and of the far side of its lane."""
+        ok = self.line_of_sight(A, B)
+        if ok.any() and self._lanes is not None:
+            ok[ok] = self.lane_sight(A[ok], B[ok])
+        return ok
+
+    def plan(self, start: np.ndarray, goal: np.ndarray, try_line_of_sight: bool = True, avoid: dict[int, float] | None = None) -> Route | None:
+        """A route from `start` to `goal`. `avoid` prices mesh edges up for this request alone (mesh edge: factor >= 1): a
+        step costs its weight times the mean of its two edges' factors, as `set_congestion` weighs them, and the search
+        runs without the cached trees, which know no such prices. A sight line ignores the prices: ask without it."""
+        return self.plan_batch([(start, goal, try_line_of_sight, avoid)])[0]
+
+    def plan_batch(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> list[Route | None]:
+        """`plan(start, goal, try_line_of_sight, avoid)` for each of `asks`, the same routes (`plan_batch_steps`)."""
+        return run_steps(self.plan_batch_steps(asks))  # type: ignore[return-value]
+
+    def plan_avoiding_steps(self, asks: list[tuple[np.ndarray, np.ndarray, dict[int, float]]]) -> Steps:
+        """`plan(start, goal, try_line_of_sight=False, avoid=avoid)` for each (start, goal, avoid) of `asks`, as a
+        planning step (`plan_batch_steps`): each such search with its own prices searches the whole map."""
+        return self.plan_batch_steps([(start, goal, False, avoid) for start, goal, avoid in asks])
+
+    def plan_batch_steps(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> Steps:
+        """`plan(start, goal, try_line_of_sight, avoid)` for each of `asks`, the same routes. Each request first finds
+        its terminals and first path (from a cached tree, a short search or, with prices, none yet) in turn, as only
+        that touches the router's state (the trees); then the requests search and funnel side by side
+        (`_finish`), their searches running without the GIL: a route that its funnel cannot repair searches the map
+        again for every traversal it bans (`_route`), and a priced one searches all of it, while depending on nothing
+        but the router's weights. A planning step (`Steps`): it hands those out, to run with other steps' (`together`)."""
+        out: list[Route | None] = [None] * len(asks)
+        jobs: list[tuple] = []
+        for k, (start, goal, try_line_of_sight, avoid) in enumerate(asks):
+            s, g = np.asarray(start, dtype=np.float64), np.asarray(goal, dtype=np.float64)
+            ok, t, nodes, cost = self._terminals(np.array([s, g]), np.array([False, True]))
+            if not ok.all():
+                continue
+            none = np.zeros(0, np.int64)
+            if try_line_of_sight and self._sight(s[None], g[None])[0]:
+                out[k] = (np.array([s, g]), none)
+                continue
+            if t[0] == t[1]:
+                ev, _ = self._events([], int(t[0]), int(t[1]))
+                assert ev is not None
+                poly, _ = self._string_pull(s, g, ev)
+                if poly is not None:
+                    out[k] = (poly, none)
+                    continue
+            snodes = {int(n): float(c) for n, c in zip(nodes[0], cost[0], strict=True) if np.isfinite(c)}
+            gnodes = {int(n): float(c) for n, c in zip(nodes[1], cost[1], strict=True) if np.isfinite(c)}
+            comp = self._comp
+            if not {int(comp[n]) for n in snodes} & {int(comp[n]) for n in gnodes}:
+                continue
+            path = None
+            if not avoid:
+                if (float(g[0]), float(g[1])) not in self._trees:
+                    path = self._astar(g, snodes, gnodes, None, cap=ASTAR_CAP)
+                if path is None:
+                    dist, pred = self._tree(g, nodes[1], cost[1])
+                    total = cost[0] + dist[nodes[0]]
+                    if not np.isfinite(total).any():
+                        continue
+                    path = self._walk(pred, nodes[0][np.argmin(total)])
+            jobs.append((k, s, g, int(t[0]), int(t[1]), snodes, gnodes, path, avoid))
+        if not jobs:
+            return out
+        self._weights()  # weighed here, not by every thread
+        done = yield [functools.partial(self._finish, *job[1:]) for job in jobs]
+        for job, route in zip(jobs, done, strict=True):
+            out[job[0]] = route
+        return out
+
+    def _finish(self, s: np.ndarray, g: np.ndarray, ts: int, tg: int, snodes: dict[int, float], gnodes: dict[int, float], path: list[int] | None, avoid: dict[int, float] | None) -> Route | None:
+        """The route of a request of `plan_batch` from its first path, the priced search first where it has none."""
+        if path is None:
+            path = self._astar(g, snodes, gnodes, None, avoid=avoid)
+            if path is None:
                 return None
-            ch = self._walk(pred, nodes[0][np.argmin(total)])
-        return self._route(s, g, int(t[0]), int(t[1]), snodes, gnodes, ch)
+        return self._route(s, g, ts, tg, snodes, gnodes, path, avoid)
 
     def _clear_many(self, polys: list[np.ndarray]) -> np.ndarray:
         cnt = np.array([len(p) - 1 for p in polys])
@@ -479,14 +1255,19 @@ class Router:
         return self._seg_clear(A, B, np.repeat(np.arange(len(polys)), cnt), len(polys), self.r)[0]
 
     def plan_many(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> list[Route | None]:
+        """Routes from each start to `goal` (`plan_many_steps`)."""
+        return run_steps(self.plan_many_steps(starts, goal, verify))  # type: ignore[return-value]
+
+    def plan_many_steps(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> Steps:
         """Routes from each start to `goal`. Without `verify` the funnelled routes are not checked against the walls (nor
         repaired where they cut a corner closer than the radius) and a start in sight of the goal is not looked for
-        first: routes only priced, by length, not walked."""
+        first: routes only priced, by length, not walked. A planning step (`Steps`): the starts its tree does not serve
+        plan on their own at its end (`plan_batch_steps`)."""
         starts = np.atleast_2d(np.asarray(starts, dtype=np.float64))
         g = np.asarray(goal, dtype=np.float64)
         n = len(starts)
         out: list[Route | None] = [None] * n
-        gok, gt, gnodes, gcost = self._terminals(g[None])
+        gok, gt, gnodes, gcost = self._terminals(g[None], True)
         if not gok[0]:
             return out
         ok, ts, nodes, cost = self._terminals(starts)
@@ -501,19 +1282,21 @@ class Router:
         if not verify:  # priced only: a route in sight of its goal funnels to the straight line anyway
             cand = cand[~np.isfinite(reach[cand]) | (ts[cand] == gt[0])]
         if len(cand):
-            for i in cand[self.line_of_sight(starts[cand], np.repeat(g[None], len(cand), 0))]:
+            for i in cand[self._sight(starts[cand], np.repeat(g[None], len(cand), 0))]:
                 out[i] = (np.array([starts[i], g]), np.zeros(0, np.int64))
 
-        todo, evs = [], []
+        # the starts whose own plan (`plan_batch`, all at the end) takes over: in the goal's triangle, or whose channel
+        # turns back on itself or cannot be funnelled clear of the walls
+        todo, evs, again = [], [], {}
         for i in np.nonzero(ok & np.isfinite(reach))[0]:
             if out[i] is not None:
                 continue
             if ts[i] == gt[0]:
-                out[i] = self.plan(starts[i], g, try_line_of_sight=False)
+                again[i] = False
                 continue
             ev, _ = self._events(self._walk(pred, first[i]), int(ts[i]), int(gt[0]))
             if ev is None:
-                out[i] = self.plan(starts[i], g)
+                again[i] = True
                 continue
             todo.append(i)
             evs.append(ev)
@@ -543,5 +1326,12 @@ class Router:
                     out[i] = (poly, ev["ch"])
                     continue
                 fixed, _ = self._string_pull(starts[i], g, ev, first=poly)
-                out[i] = (fixed, ev["ch"]) if fixed is not None else self.plan(starts[i], g)
+                if fixed is not None:
+                    out[i] = (fixed, ev["ch"])
+                else:
+                    again[i] = True
+        if again:
+            routes = yield from self.plan_batch_steps([(starts[i], g, sight, None) for i, sight in again.items()])
+            for i, route in zip(again, routes, strict=True):
+                out[i] = route
         return out

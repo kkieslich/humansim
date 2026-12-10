@@ -26,7 +26,6 @@ locomotion:
   lateral_profile:
     harmonics: [[0.02, 0.3]]
   footprint_length: 1.1
-  recovery: {stall_after_s: 3.0, reverse_m: 0.3}
 local_planner_params:
   heading_source: total
 interaction_class: cart
@@ -52,8 +51,6 @@ def test_nested_locomotion_yaml_maps_onto_flat_fields(tmp_path: Path) -> None:
     assert loc.speed_amplitude_scale == ParamDist(1.0, 0.15, 0.5, 1.5)
     assert loc.lateral_profile == ((0.02, 0.3),)
     assert loc.footprint_length.mean == 1.1
-    assert loc.recovery_stall_after_s.mean == 3.0
-    assert loc.recovery_reverse_m.mean == 0.3
     assert at.local_planner_params["heading_source"] == ParamDist(1.0, 0.0, 1.0, 1.0)
     assert at.interaction_class == "cart"
     assert at.assets == ("human::mobility/cart",)
@@ -70,6 +67,8 @@ def test_heading_source_words_map_to_numbers() -> None:
 def test_locomotion_rejects_unknown_keys_bad_kinematics_and_too_many_harmonics() -> None:
     with pytest.raises(ValueError, match="unknown locomotion fields"):
         converter.structure({"name": "x", "locomotion": {"candence": {}}}, AgentType)
+    with pytest.raises(ValueError, match="unknown locomotion fields"):
+        converter.structure({"name": "x", "locomotion": {"recovery": {"stall_after_s": 3.0}}}, AgentType)  # stalls are the global planner's
     with pytest.raises(ValueError, match="unknown locomotion cadence fields"):
         converter.structure({"name": "x", "locomotion": {"cadence": {"bass": 1.0}}}, AgentType)
     with pytest.raises(ValueError):
@@ -87,11 +86,10 @@ def test_empty_locomotion_section_activates_defaults() -> None:
 
 
 def test_extends_merges_locomotion_sub_dicts_field_by_field() -> None:
-    parent = {"name": "parent", "locomotion": {"kinematics": "along_heading", "cadence": {"base": 0.6, "per_speed": 0.4, "min": 0.6, "max": 1.4}, "recovery": {"stall_after_s": 3.0, "reverse_m": 0.3}}, "pose": {"walk": {"base": "seated", "symmetric": False}}}
-    child = {"name": "child", "extends": "parent", "locomotion": {"cadence": {"max": 1.2}, "recovery": {"reverse_m": 0.0}}, "pose": {"walk": {"symmetric": True}}}
+    parent = {"name": "parent", "locomotion": {"kinematics": "along_heading", "cadence": {"base": 0.6, "per_speed": 0.4, "min": 0.6, "max": 1.4}}, "pose": {"walk": {"base": "seated", "symmetric": False}}}
+    child = {"name": "child", "extends": "parent", "locomotion": {"cadence": {"max": 1.2}}, "pose": {"walk": {"symmetric": True}}}
     merged = resolve_extends({"child": child}, {"parent": parent})["child"]
     assert merged["locomotion"]["cadence"] == {"base": 0.6, "per_speed": 0.4, "min": 0.6, "max": 1.2}
-    assert merged["locomotion"]["recovery"] == {"stall_after_s": 3.0, "reverse_m": 0.0}
     assert merged["locomotion"]["kinematics"] == "along_heading"
     assert merged["pose"] == {"walk": {"base": "seated", "symmetric": True}}
     at = converter.structure(merged, AgentType)
@@ -140,7 +138,6 @@ def test_shipped_wheelchair_manual_profile() -> None:
     assert at.locomotion_active is True
     assert at.locomotion.kinematics == "along_heading"
     assert at.locomotion.footprint_length.mean == 1.1
-    assert at.locomotion.recovery_stall_after_s.mean == 3.0
     assert at.interaction_class == "wheelchair"
     assert at.assets == ("human::mobility::wheelchair",)
     assert at.local_planner == "hsfm"
@@ -190,7 +187,6 @@ def test_shipped_adult_limp_right_profile() -> None:
     sampled = sample_agent_type(limp, np.random.default_rng(3))
     assert sampled.locomotion.active
     assert sampled.locomotion.footprint_length == 0.0
-    assert sampled.locomotion.recovery_stall_after_s == 0.0
 
 
 @pytest.mark.parametrize("name", ["wheelchair_manual", "wheelchair_electric", "adult_limp_right"])

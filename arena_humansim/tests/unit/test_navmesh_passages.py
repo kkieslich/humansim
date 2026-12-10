@@ -12,7 +12,7 @@ import pytest
 
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import Passage, SampledLocomotion, WallTrailing
-from arena_humansim.global_planner import LANE_OFFSET_M
+from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import LINE_UP, LOOK_AHEAD, LOOK_CUT, LOOK_MIN, LOOK_STEP, NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
@@ -29,7 +29,7 @@ def _walls(width: float) -> list[tuple[tuple[float, float], tuple[float, float]]
 
 
 def _planner(width: float, side: str = "right") -> NavMeshPlanner:
-    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side=side, lane_offset=LANE_OFFSET_M)
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side=side, lane_weight=LANE_WEIGHT)
     planner.set_walls(_walls(width))
     return planner
 

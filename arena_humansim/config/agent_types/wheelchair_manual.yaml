@@ -34,7 +34,6 @@ locomotion:
     harmonics: [[0.12, 0.0], [0.05, 1.1]]
     amplitude_scale: {mean: 1.0, std: 0.15, clip_low: 0.5, clip_high: 1.5}
   footprint_length: 1.1
-  recovery: {stall_after_s: 3.0, reverse_m: 0.3}
 
 pose:
   walk:

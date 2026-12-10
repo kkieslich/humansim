@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from arena_humansim.core.agents.base import BaseAgent
-from arena_humansim.global_planner import LANE_OFFSET_M
+from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import TURN_HOLD, TURN_STUCK_S, TURN_YIELD_S, Narrow, NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
@@ -27,7 +27,7 @@ def _walls(width: float) -> list[tuple[tuple[float, float], tuple[float, float]]
 
 
 def _planner(width: float) -> NavMeshPlanner:
-    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_offset=LANE_OFFSET_M)
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
     planner.set_walls(_walls(width))
     planner.set_timing(0.05, 8.0)
     return planner
@@ -58,7 +58,8 @@ def test_one_waits_before_the_passage_while_one_comes_through_the_other_way(agen
     hold = _hold(planner, 2)
     assert hold is not None
     assert hold[0] == pytest.approx(5.0 + TURN_HOLD, abs=0.3)
-    assert (hold[2], hold[3]) == pytest.approx((-1.0, 0.0), abs=1e-6)
+    # it faces the passage (coming over from its lane in the hall, a little askew)
+    assert hold[2] < -0.99 and abs(hold[3]) < 0.1
 
     inside.state.pose.x = 6.5
     planner.compute([inside, waiting], _go({1: EAST, 2: WEST}))
@@ -134,7 +135,7 @@ def _door_planner(width: float) -> NavMeshPlanner:
     w = width / 2.0
     outline = [(-10.0, -5.0), (10.0, -5.0), (10.0, 5.0), (-10.0, 5.0)]
     walls = [*zip(outline, outline[1:] + outline[:1], strict=True), ((0.0, -5.0), (0.0, -w)), ((0.0, w), (0.0, 5.0))]
-    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_offset=LANE_OFFSET_M)
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
     planner.set_walls(walls)
     planner.set_timing(0.05, 8.0)
     return planner
@@ -223,6 +224,7 @@ def test_the_end_keeps_the_passage_until_the_walker_it_got_it_for_went_in(agent_
         planner.compute([slow, other], _go({2: WEST, 1: EAST}))
         held.append((_hold(planner, 2) is not None, _hold(planner, 1) is not None))
     assert all(h == (False, True) for h in held)
+
 
 def test_the_waiting_walkers_of_one_end_line_up_in_the_order_they_came(agent_factory: Callable[..., BaseAgent]) -> None:
     planner = _planner(1.0)

@@ -109,32 +109,52 @@ def cast_one(
     ny: int,
     buf: np.ndarray,
 ) -> float:
-    """Ray parameter of the first wall hit along (ox, oy) + t * (dx, dy), capped at cap, with buf holding one slot per wall."""
+    """Ray parameter of the first wall hit along (ox, oy) + t * (dx, dy), capped at cap, with buf holding one slot per wall.
+
+    The walls tried are every wall, or those of the cells round the ray's middle that `query_walls` would list, each
+    tried in the first such cell it lies in; the first hit is the least parameter among them, whatever their order, so
+    they are tried as found (`query_walls` sorts them, by insertion: quadratic in their number for a long ray)."""
     n_walls = seg.shape[0]
     best = cap
     half = 0.5 * cap * math.hypot(dx, dy)
     span = 2.0 * half / cell + 2.0
     if span * span >= n_walls:
-        k = n_walls
         for w in range(n_walls):
-            buf[w] = w
-    else:
-        k = query_walls(cell_start, cell_walls, wall_cx0, wall_cy0, origin_x, origin_y, cell, nx, ny, ox + 0.5 * cap * dx, oy + 0.5 * cap * dy, half, buf)
-    for j in range(k):
-        w = buf[j]
-        ax = seg[w, 0]
-        ay = seg[w, 1]
-        ex = seg[w, 2] - ax
-        ey = seg[w, 3] - ay
-        wx = ax - ox
-        wy = ay - oy
-        denom = dx * ey - dy * ex
-        if abs(denom) <= 1e-12:
-            continue
-        t = (wx * ey - wy * ex) / denom
-        u = (wx * dy - wy * dx) / denom
-        if 0.0 <= t < best and 0.0 <= u <= 1.0:
-            best = t
+            best = _hit(ox, oy, dx, dy, best, seg, w)
+        return best
+    x = ox + 0.5 * cap * dx
+    y = oy + 0.5 * cap * dy
+    qx0 = max(int(math.floor((x - half - origin_x) / cell)), 0)
+    qy0 = max(int(math.floor((y - half - origin_y) / cell)), 0)
+    qx1 = min(int(math.floor((x + half - origin_x) / cell)), nx - 1)
+    qy1 = min(int(math.floor((y + half - origin_y) / cell)), ny - 1)
+    for cy in range(qy0, qy1 + 1):
+        for cx in range(qx0, qx1 + 1):
+            c = cy * nx + cx
+            for t in range(cell_start[c], cell_start[c + 1]):
+                w = cell_walls[t]
+                if cx != max(qx0, wall_cx0[w]) or cy != max(qy0, wall_cy0[w]):
+                    continue
+                best = _hit(ox, oy, dx, dy, best, seg, w)
+    return best
+
+
+@njit(cache=True, inline="always")
+def _hit(ox: float, oy: float, dx: float, dy: float, best: float, seg: np.ndarray, w: int) -> float:
+    """`best`, or the ray parameter where (ox, oy) + t * (dx, dy) crosses wall `w` where that is less."""
+    ax = seg[w, 0]
+    ay = seg[w, 1]
+    ex = seg[w, 2] - ax
+    ey = seg[w, 3] - ay
+    wx = ax - ox
+    wy = ay - oy
+    denom = dx * ey - dy * ex
+    if abs(denom) <= 1e-12:
+        return best
+    t = (wx * ey - wy * ex) / denom
+    u = (wx * dy - wy * dx) / denom
+    if 0.0 <= t < best and 0.0 <= u <= 1.0:
+        return t
     return best
 
 
