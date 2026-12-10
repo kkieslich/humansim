@@ -357,6 +357,9 @@ class NavMeshPlanner(GlobalPlanner):
         self._routers: dict[tuple[float, bool], Router] = {}
         self._body_routers: dict[float, Router] = {}
         self._routed: dict[int, tuple[float, float]] = {}
+        #: the walkers whose last plan at their clearance found no route: their plans run the searches of the inflation
+        #: router's fallback ahead, side by side with their own (`Router.speculate_steps`)
+        self._lost: set[int] = set()
         self._blocked_edges = np.zeros(0, np.int64)
         self._meshed: set[tuple[float, ...]] = set()
         self._snapped: dict[tuple[float, float], tuple[float, float] | None] = {}
@@ -725,6 +728,8 @@ class NavMeshPlanner(GlobalPlanner):
         present = {a.state.agent_id for a in agents}
         if self._routed:
             self._routed = {aid: key for aid, key in self._routed.items() if aid in present}
+        if self._lost:
+            self._lost &= present
         if self._route_slow:
             self._route_slow = {aid: slow for aid, slow in self._route_slow.items() if aid in present}
         self._congestion_updated = False
@@ -1867,6 +1872,7 @@ class NavMeshPlanner(GlobalPlanner):
         self._round_side.clear()
         self._turn_queue_depth.clear()
         self._route_slow.clear()
+        self._lost.clear()
         self._congestion_updated = False
 
     def _reroute(self, agents: list, goals: dict[int, Pose2D], high_level_commands: dict[int, HighLevelCommand]) -> None:
@@ -2161,14 +2167,16 @@ class NavMeshPlanner(GlobalPlanner):
             clearance = self.clearance_for(self._radius_of(agent_id))
             by_goal.setdefault((target.x, target.y, clearance, self._class_of.get(agent_id, frozenset()), self._keeps_lanes(agent_id)), []).append((agent_id, agent_pos, target))
         # the groups plan side by side (`together`): the searches their routers hand out run at once
-        for found in run_steps(together(*(self._plan_goal_steps(key, group) for key, group in by_goal.items()))):  # type: ignore[union-attr]
+        for found in run_steps(together(*(self._plan_goal_steps(key, group) for key, group in by_goal.items()))):
             plans.update(found)
         for aid, wp in plans.items():
+            if wp is not None:
+                self._lost.discard(aid)
             if wp is not None and len(wp) >= 2 and ((cached := self._path_cache.get(aid)) is None or wp is not cached[1]):
                 self._route_slow.pop(aid, None)
         return plans
 
-    def _plan_goal_steps(self, key: tuple[float, float, float, frozenset[str], bool], group: list[tuple[int, Pose2D, Pose2D]]) -> Steps:
+    def _plan_goal_steps(self, key: tuple[float, float, float, frozenset[str], bool], group: list[tuple[int, Pose2D, Pose2D]]) -> Steps[dict[int, list[Pose2D] | None]]:
         """The routes of one group of `_plan` (one target, clearance, closed halves and lane keeping): a planning step."""
         _, _, clearance, closed, lanes = key
         base = self._base(closed, lanes)
@@ -2177,14 +2185,20 @@ class NavMeshPlanner(GlobalPlanner):
         if router is not base:
             # no route keeps the margin (a door narrower than the agent's comfort): the bare inflation radius
             missing = [entry for entry in group if found.get(entry[0]) is None]
+            self._lost.update(entry[0] for entry in missing)
             if missing:
                 found.update((yield from self._plan_group_steps(base, missing, base)))
         for agent_id, _, target in group:
             if found.get(agent_id) is not None:
                 self._routed[agent_id] = (round(target.x, 3), round(target.y, 3))
-        for agent_id, agent_pos, target in group:
-            if found.get(agent_id) is None and (way := self._escape(agent_id, agent_pos, target, clearance)) is not None:
-                found[agent_id] = way
+        # the escapes of the agents left without a route search side by side
+        lost = [entry for entry in group if found.get(entry[0]) is None]
+        if lost:
+            self._lost.update(entry[0] for entry in lost)
+            ways = yield from together(*(self._escape_steps(agent_id, agent_pos, target, clearance) for agent_id, agent_pos, target in lost))
+            for (agent_id, _, _), way in zip(lost, ways, strict=True):
+                if way is not None:
+                    found[agent_id] = way
         return found
 
     def _congested(self, kept: set[int]) -> set[int]:
@@ -2238,13 +2252,17 @@ class NavMeshPlanner(GlobalPlanner):
         return replan
 
     def _escape(self, agent_id: int, agent_pos: Pose2D, target: Pose2D, clearance: float) -> list[Pose2D] | None:
+        """`_escape_steps` run to its end."""
+        return run_steps(self._escape_steps(agent_id, agent_pos, target, clearance))
+
+    def _escape_steps(self, agent_id: int, agent_pos: Pose2D, target: Pose2D, clearance: float) -> Steps[list[Pose2D] | None]:
         """The way back for an agent the crowd pushed off the floor its route keeps, into a gap narrower than the
         inflation radius (a niche in a wall, between a pillar and a wall), where no route at its `clearance` or the
         inflation radius starts: along the route its body fits (`body_clearance`) to the first point within `ESCAPE_M`
         that keeps the inflation radius and reaches the target from there, then on by its own route. Without it, the
         agent walks straight at its target into the wall, or stands in the niche, for good. Only for an agent that had a
         route to this target before, so a target behind a door narrower than the inflation radius stays out of reach.
-        None where there is no such way."""
+        None where there is no such way. A planning step (`Steps`)."""
         assert self._router is not None
         body = self.body_clearance(self._radius_of(agent_id))
         if body is None or self._routed.get(agent_id) != (round(target.x, 3), round(target.y, 3)):
@@ -2258,7 +2276,7 @@ class NavMeshPlanner(GlobalPlanner):
         router = self._body_router(body, closed)
         start = router.snap(np.array([agent_pos.x, agent_pos.y], dtype=np.float64))
         end = router.snap(goal)
-        route = None if start is None or end is None or not reach else router.plan(start, end, try_line_of_sight=False)
+        route = None if start is None or end is None or not reach else (yield from router.plan_batch_steps([(start, end, False, None)]))[0]
         if route is None:
             return None
         line = route[0]
@@ -2273,7 +2291,7 @@ class NavMeshPlanner(GlobalPlanner):
             return None
         out = Pose2D(x=float(pts[back, 0]), y=float(pts[back, 1]))
         entry = [(agent_id, out, target)]
-        rest = self._plan_group(self._router_for(clearance, closed, lanes), entry, base).get(agent_id) or self._plan_group(base, entry, base).get(agent_id)
+        rest = (yield from self._plan_group_steps(self._router_for(clearance, closed, lanes), entry, base)).get(agent_id) or (yield from self._plan_group_steps(base, entry, base)).get(agent_id)
         if rest is None:
             return None
         head = [Pose2D(x=float(x), y=float(y)) for x, y in line[1 : int(np.searchsorted(along, at[back]))]]
@@ -2286,11 +2304,34 @@ class NavMeshPlanner(GlobalPlanner):
         need = max(self._radius_of(agent_id), MIN_BODY_RADIUS) + LANE_WALL_GAP
         return bool(router._clear_many([polyline])[0] >= need - 1e-9)
 
+    def _fallback_ahead(self, router: Router, base: Router, entries: list[tuple[int, Pose2D, Pose2D, np.ndarray]], snapped: Pose2D) -> Steps[None] | None:
+        """The searches the inflation router's fallback (`_plan_goal_steps`) would run for the agents of `entries` that
+        found no route at their clearance last time (`_lost`), as a planning step that runs them ahead
+        (`Router.speculate_steps`): they likely find none again, and the fallback then has their answers at once
+        instead of searching after the plans at `router`'s clearance. Only the starts and the goal the fallback plans
+        from (snapped by `base`, inside the mesh frame)."""
+        goal = np.array([snapped.x, snapped.y])
+        if (self._inside(goal) != goal).any():
+            return None
+        starts = []
+        for agent_id, agent_pos, _, _ in entries:
+            if agent_id not in self._lost:
+                continue
+            start = base.snap(np.array([agent_pos.x, agent_pos.y], dtype=np.float64))
+            if start is not None and not (self._inside(start) != start).any():
+                starts.append(start)
+        return base.speculate_steps(np.array(starts), goal) if starts else None
+
+    @staticmethod
+    def _first[A](steps: Steps[tuple[A, *tuple[object, ...]]]) -> Steps[A]:
+        """The result of the first of `together`'s steps."""
+        return (yield from steps)[0]
+
     def _plan_group(self, router: Router, group: list[tuple[int, Pose2D, Pose2D]], base: Router | None = None) -> dict[int, list[Pose2D] | None]:
         """Routes for agents with one target (`_plan_group_steps`)."""
-        return run_steps(self._plan_group_steps(router, group, base))  # type: ignore[return-value]
+        return run_steps(self._plan_group_steps(router, group, base))
 
-    def _plan_group_steps(self, router: Router, group: list[tuple[int, Pose2D, Pose2D]], base: Router | None = None) -> Steps:
+    def _plan_group_steps(self, router: Router, group: list[tuple[int, Pose2D, Pose2D]], base: Router | None = None) -> Steps[dict[int, list[Pose2D] | None]]:
         """Routes for agents with one target, by `router`'s clearance, their inner corners on the lane side; `base` is
         the inflation router of their walls (`self._router` where they climb every half). A planning step (`Steps`):
         the routes of the starts the goal's tree does not serve and the priced routes of stalled walkers are searched
@@ -2322,6 +2363,9 @@ class NavMeshPlanner(GlobalPlanner):
         # without); one that cannot step aside keeps the route it follows unless the new one pays for its turn
         asks = [(k, i) for k, i in enumerate(np.nonzero(~direct)[0].tolist()) if entries[i][0] in self._stuck] if self._stuck and not self._pricing else []
         many = router.plan_many_steps(framed[~direct], self._inside(goal), verify=not self._pricing)
+        ahead = self._fallback_ahead(router, base, entries, snapped) if base is not None and router is not base and self._lost and not self._pricing else None
+        if ahead is not None:
+            many = self._first(together(many, ahead))
         kept: dict[int, list[Pose2D]] = {}
         if asks:
             routes, priced = yield from together(many, router.plan_avoiding_steps([(framed[i], self._inside(goal), self._stuck_edges(router, self._stuck[entries[i][0]][0])) for _, i in asks]))
@@ -2329,7 +2373,7 @@ class NavMeshPlanner(GlobalPlanner):
                 if route is not None:
                     routes[k] = route
                 agent_id, agent_pos, target, _ = entries[i]
-                if routes[k] is not None and self._keeps_route(router, agent_id, agent_pos, target, routes[k][0]):
+                if (chosen := routes[k]) is not None and self._keeps_route(router, agent_id, agent_pos, target, chosen[0]):
                     kept[agent_id] = self._path_cache[agent_id][1]
         else:
             routes = yield from many

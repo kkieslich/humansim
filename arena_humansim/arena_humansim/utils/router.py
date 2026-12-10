@@ -5,6 +5,7 @@ import math
 import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, overload
 
 import numba
 import numpy as np
@@ -31,6 +32,8 @@ SNAP_MARGIN = 0.01  # a snapped point ends up this far outside the inflation ban
 SNAP_TRIES = 8
 REACH_NUDGE = 1e-3  # candidates start this far inside their triangle so the snap pushes them to its side of a wall [m]
 REACH_TRIES = 12
+#: At most this many failed requests are remembered (`Router._no_route`) until the weights next change
+FAILED_MEMO = 4096
 #: Crossing points are sampled along each passable mesh edge at most this far apart, at least `r` from its ends, at most
 #: `PORTAL_MAX` per edge: the route search prices the straight steps between them, so the channel it picks is the one
 #: whose taut path is shortest up to this spacing (pricing edge midpoints instead picks channels that zig-zag)
@@ -45,8 +48,8 @@ LANE_SIGHT_STEP = 1.0
 
 Route = tuple[np.ndarray, np.ndarray]
 #: A planning step that hands out searches to run (`Router.plan_batch_steps`): it yields the searches it needs, is sent
-#: their results in that order, and returns its own result
-Steps = Generator[list[Callable[[], object]], list, object]
+#: their results in that order (each search's own type), and returns its own result, `R`
+type Steps[R] = Generator[list[Callable[[], object]], list[Any], R]
 
 
 def _lane_lines(mesh: Mesh, frame: LaneField) -> tuple[np.ndarray, np.ndarray]:
@@ -221,7 +224,7 @@ def _astar_csr(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, xy: np
         ban_from[key // n_edges] = True
     size = 0
     for k in range(len(s_nodes)):
-        n, c = s_nodes[k], s_cost[k]
+        n, c = int(s_nodes[k]), s_cost[k]
         best[n] = c
         parent[n] = -1
         h = hcache[n] = _hypot(xy[n, 0] - gx, xy[n, 1] - gy)
@@ -281,7 +284,7 @@ def _astar_csr(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, xy: np
         pn = pe[n]
         check = nb > 0 and ban_from[pn]
         for j in range(indptr[n], indptr[n + 1]):
-            m = indices[j]
+            m = int(indices[j])
             w = data[j]
             if check:
                 key = pn * n_edges + pe[m]
@@ -431,7 +434,7 @@ def _pool(name: str = "trees") -> ThreadPoolExecutor:
     return _POOLS[name]
 
 
-def run_steps(steps: Steps) -> object:
+def run_steps[R](steps: Steps[R]) -> R:
     """Run a planning step to its end (`Steps`), the searches it hands out at once side by side."""
     try:
         jobs = next(steps)
@@ -449,7 +452,11 @@ def _run_jobs(jobs: list[Callable[[], object]]) -> list:
     return [job() for job in jobs]
 
 
-def together(*steps: Steps) -> Steps:
+@overload
+def together[A, B](a: Steps[A], b: Steps[B], /) -> Steps[tuple[A, B]]: ...
+@overload
+def together[R](*steps: Steps[R]) -> Steps[tuple[R, ...]]: ...
+def together(*steps: Steps[Any]) -> Steps[tuple[Any, ...]]:
     """Planning steps run side by side: each one advanced in turn to the searches it needs, all of those handed out at
     once; returns their results in order. What a step does between its searches happens in the same order as without."""
     out: list = [None] * len(steps)
@@ -469,7 +476,7 @@ def together(*steps: Steps) -> Steps:
                 out[i] = stop.value
             k += len(jobs)
         live = ahead
-    return out
+    return tuple(out)
 
 
 _WARM = False
@@ -524,6 +531,10 @@ class Router:
         #: the step weights of the forward and the transposed graph under the current congestion, weighed on first use
         self._data: np.ndarray | None = None
         self._t_data: np.ndarray | None = None
+        #: the requests of `_finish` that found no route under the current weights (`_no_route`)
+        self._no_route: set[tuple] = set()
+        #: trees of `nearest_reachable`'s candidates built ahead (`_reach_ahead`), for `_tree` to take while it runs
+        self._spare: dict[tuple[float, float], tuple[np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray]]] = {}
         _warm()
         self._graph()
 
@@ -596,6 +607,7 @@ class Router:
         want = {key: self._seeds[key] for key, n in self._uses.items() if n >= PREFETCH_USES and key in self._seeds}
         self._forget_trees()
         self._data = self._t_data = None
+        self._no_route = set()
         if want and slow is not None and self._topology is not None:
             self._prefetch(list(want), list(want.values()))
 
@@ -688,6 +700,7 @@ class Router:
         mesh = self.mesh
         N = len(self._s_edge)
         self._data = self._t_data = None
+        self._no_route = set()
         if self._topology is not None:
             return
         self._open = ~mesh.e_con & (mesh.e_len >= 2 * self.r - 1e-9)
@@ -1070,6 +1083,9 @@ class Router:
             gm = (gnodes >= 0) & np.isfinite(gcost)
             gn, gc = np.ascontiguousarray(gnodes[gm], dtype=np.int64), np.ascontiguousarray(gcost[gm], dtype=np.float64)
             hit = self._built_ahead(key, gn, gc)
+            spare = self._spare.pop(key, None) if hit is None and self._spare else None
+            if spare is not None and np.array_equal(spare[0], gn) and np.array_equal(spare[1], gc):
+                hit = spare[2]
             if hit is None:
                 hit = _tree_csr(self._t_indptr, self._t_indices, self._weights(transposed=True), gn, gc)
             if len(self._trees) >= TREE_CACHE:
@@ -1126,11 +1142,47 @@ class Router:
         inward = V.mean(1)[:, None] - C
         cand = (C + inward / np.maximum(np.hypot(inward[..., 0], inward[..., 1]), TOL)[..., None] * REACH_NUDGE).reshape(-1, 2)
         best, best_d = s, float(np.hypot(*(s - g)))
-        for q0 in cand[np.argsort(np.hypot(*(cand - g).T), kind="stable")[:REACH_TRIES]]:
-            q = self.snap(q0)
-            if q is not None and np.hypot(*(q - g)) < best_d and self.plan(s, q) is not None:
-                best, best_d = q, float(np.hypot(*(q - g)))
+        qs = [self.snap(q0) for q0 in cand[np.argsort(np.hypot(*(cand - g).T), kind="stable")[:REACH_TRIES]]]
+        ahead = False
+        try:
+            for k, q in enumerate(qs):
+                if q is not None and np.hypot(*(q - g)) < best_d:
+                    if self.plan(s, q) is not None:
+                        best, best_d = q, float(np.hypot(*(q - g)))
+                    elif not ahead:
+                        # none to the nearest candidate: likely none to the others either, whose searches run ahead
+                        ahead = True
+                        self._reach_ahead(s, [p for p in qs[k + 1 :] if p is not None and np.hypot(*(p - g)) < best_d])
+        finally:
+            self._spare.clear()
         return best
+
+    def _reach_ahead(self, s: np.ndarray, qs: list[np.ndarray]) -> None:
+        """The searches `plan(s, q)` would run for each of `qs`, run side by side: their trees (`_spare`, which `_tree`
+        takes) and the requests without a route among them (`_no_route`), so `nearest_reachable`, asking them in turn,
+        has those at once. Changes no other state: the trees are cached only where `plan` asks for them."""
+        _, jobs = self._requests([(s, q, True, None) for q in qs], peek=True, spare=True)
+        if len(jobs) < 2:
+            return
+        self._weights()
+        self._weights(transposed=True)
+        _run_jobs([functools.partial(self._spare_finish, *job[1:]) for job in jobs])
+
+    def _spare_finish(self, s: np.ndarray, g: np.ndarray, ts: int, tg: int, snodes: dict[int, float], gnodes: dict[int, float], path: list[int] | None, seeds: tuple[np.ndarray, np.ndarray] | None) -> Route | None:
+        """`_finish` of a request of `_reach_ahead`, first building its goal's tree where it has no path yet (`seeds`:
+        the terminals' crossing points and costs) and keeping it in `_spare`."""
+        if path is None:
+            assert seeds is not None and self._t_data is not None
+            nodes, cost = seeds
+            gm = (nodes[1] >= 0) & np.isfinite(cost[1])
+            gn, gc = np.ascontiguousarray(nodes[1][gm], dtype=np.int64), np.ascontiguousarray(cost[1][gm], dtype=np.float64)
+            tree = _tree_csr(self._t_indptr, self._t_indices, self._t_data, gn, gc)
+            self._spare[(float(g[0]), float(g[1]))] = (gn, gc, tree)
+            total = cost[0] + tree[0][nodes[0]]
+            if not np.isfinite(total).any():
+                return None
+            path = self._walk(tree[1], nodes[0][np.argmin(total)])
+        return self._finish(s, g, ts, tg, snodes, gnodes, path, None)
 
     def components(self, pts: np.ndarray) -> list[frozenset[int]]:
         """Step graph components each point enters after a snap, empty when it is walled in or off the mesh."""
@@ -1184,20 +1236,45 @@ class Router:
 
     def plan_batch(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> list[Route | None]:
         """`plan(start, goal, try_line_of_sight, avoid)` for each of `asks`, the same routes (`plan_batch_steps`)."""
-        return run_steps(self.plan_batch_steps(asks))  # type: ignore[return-value]
+        return run_steps(self.plan_batch_steps(asks))
 
-    def plan_avoiding_steps(self, asks: list[tuple[np.ndarray, np.ndarray, dict[int, float]]]) -> Steps:
+    def plan_avoiding_steps(self, asks: list[tuple[np.ndarray, np.ndarray, dict[int, float]]]) -> Steps[list[Route | None]]:
         """`plan(start, goal, try_line_of_sight=False, avoid=avoid)` for each (start, goal, avoid) of `asks`, as a
         planning step (`plan_batch_steps`): each such search with its own prices searches the whole map."""
         return self.plan_batch_steps([(start, goal, False, avoid) for start, goal, avoid in asks])
 
-    def plan_batch_steps(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> Steps:
+    def plan_batch_steps(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]]) -> Steps[list[Route | None]]:
         """`plan(start, goal, try_line_of_sight, avoid)` for each of `asks`, the same routes. Each request first finds
         its terminals and first path (from a cached tree, a short search or, with prices, none yet) in turn, as only
         that touches the router's state (the trees); then the requests search and funnel side by side
         (`_finish`), their searches running without the GIL: a route that its funnel cannot repair searches the map
         again for every traversal it bans (`_route`), and a priced one searches all of it, while depending on nothing
         but the router's weights. A planning step (`Steps`): it hands those out, to run with other steps' (`together`)."""
+        out, jobs = self._requests(asks)
+        if not jobs:
+            return out
+        self._weights()  # weighed here, not by every thread
+        done = yield [functools.partial(self._finish, *job[1:]) for job in jobs]
+        for job, route in zip(jobs, done, strict=True):
+            out[job[0]] = route
+        return out
+
+    def speculate_steps(self, starts: np.ndarray, goal: np.ndarray) -> Steps[None]:
+        """The searches `plan_many_steps(starts, goal)` would hand out for starts whose channel it cannot funnel, run
+        ahead for starts that likely need them (walkers that found no route at another clearance or a tick before): a
+        planning step that returns nothing. It changes no state but the record of requests without a route (`_no_route`),
+        which the requests it guessed right then answer at once; a wrong guess is a request no one asks."""
+        _, jobs = self._requests([(s, goal, True, None) for s in np.atleast_2d(starts)], peek=True)
+        if jobs:
+            self._weights()
+            yield [functools.partial(self._finish, *job[1:]) for job in jobs]
+
+    def _requests(self, asks: list[tuple[np.ndarray, np.ndarray, bool, dict[int, float] | None]], peek: bool = False, spare: bool = False) -> tuple[list[Route | None], list[tuple]]:
+        """The routes of `plan_batch_steps` found without a search of their own (sight lines, the goal's triangle) and
+        the requests left to `_finish` (index, start, goal, terminals, crossing points, first path, prices). With `peek`
+        the trees are only looked at, not built nor touched: a request whose tree is not cached is left out, or with
+        `spare` kept with no path and its terminals' crossing points and costs in place of the prices
+        (`_spare_finish`)."""
         out: list[Route | None] = [None] * len(asks)
         jobs: list[tuple] = []
         for k, (start, goal, try_line_of_sight, avoid) in enumerate(asks):
@@ -1226,27 +1303,47 @@ class Router:
                 if (float(g[0]), float(g[1])) not in self._trees:
                     path = self._astar(g, snodes, gnodes, None, cap=ASTAR_CAP)
                 if path is None:
-                    dist, pred = self._tree(g, nodes[1], cost[1])
+                    if peek:
+                        cached = self._trees.get((float(g[0]), float(g[1])))
+                        if cached is None:
+                            if spare:
+                                jobs.append((k, s, g, int(t[0]), int(t[1]), snodes, gnodes, None, (nodes, cost)))
+                            continue
+                        dist, pred = cached
+                    else:
+                        dist, pred = self._tree(g, nodes[1], cost[1])
                     total = cost[0] + dist[nodes[0]]
                     if not np.isfinite(total).any():
                         continue
                     path = self._walk(pred, nodes[0][np.argmin(total)])
             jobs.append((k, s, g, int(t[0]), int(t[1]), snodes, gnodes, path, avoid))
-        if not jobs:
-            return out
-        self._weights()  # weighed here, not by every thread
-        done = yield [functools.partial(self._finish, *job[1:]) for job in jobs]
-        for job, route in zip(jobs, done, strict=True):
-            out[job[0]] = route
-        return out
+        return out, jobs
 
     def _finish(self, s: np.ndarray, g: np.ndarray, ts: int, tg: int, snodes: dict[int, float], gnodes: dict[int, float], path: list[int] | None, avoid: dict[int, float] | None) -> Route | None:
-        """The route of a request of `plan_batch` from its first path, the priced search first where it has none."""
+        """The route of a request of `plan_batch` from its first path, the priced search first where it has none. A
+        request that found none is remembered until the weights change (`_no_route`): asked again, it finds none at once."""
+        key = self._failed_key(s, g, ts, tg, snodes, gnodes, path, avoid)
+        if key in self._no_route:
+            return None
         if path is None:
             path = self._astar(g, snodes, gnodes, None, avoid=avoid)
-            if path is None:
-                return None
-        return self._route(s, g, ts, tg, snodes, gnodes, path, avoid)
+        route = None if path is None else self._route(s, g, ts, tg, snodes, gnodes, path, avoid)
+        if route is None:
+            no_route = self._no_route
+            if len(no_route) >= FAILED_MEMO:
+                no_route.clear()
+            no_route.add(key)
+        return route
+
+    @staticmethod
+    def _failed_key(s: np.ndarray, g: np.ndarray, ts: int, tg: int, snodes: dict[int, float], gnodes: dict[int, float], path: list[int] | None, avoid: dict[int, float] | None) -> tuple:
+        """Everything a request of `_finish` depends on besides the router's state, which `_no_route` is cleared with:
+        a failed request is a walker pushed where no route at its clearance can be funnelled, which the planner asks
+        again for in the same tick (the unverified retry of `plan_many_steps`, the inflation router, `_escape`, the
+        detour to the nearest reachable point) and whose search of the whole map, once per traversal it bans
+        (`MAX_RESEARCH`), would run again each time. The order of the terminals' points is part of it, as the searches
+        start from them in that order."""
+        return (s.tobytes(), g.tobytes(), ts, tg, tuple(snodes.items()), tuple(gnodes.items()), None if path is None else tuple(path), None if not avoid else tuple(avoid.items()))
 
     def _clear_many(self, polys: list[np.ndarray]) -> np.ndarray:
         cnt = np.array([len(p) - 1 for p in polys])
@@ -1256,9 +1353,9 @@ class Router:
 
     def plan_many(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> list[Route | None]:
         """Routes from each start to `goal` (`plan_many_steps`)."""
-        return run_steps(self.plan_many_steps(starts, goal, verify))  # type: ignore[return-value]
+        return run_steps(self.plan_many_steps(starts, goal, verify))
 
-    def plan_many_steps(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> Steps:
+    def plan_many_steps(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> Steps[list[Route | None]]:
         """Routes from each start to `goal`. Without `verify` the funnelled routes are not checked against the walls (nor
         repaired where they cut a corner closer than the radius) and a start in sight of the goal is not looked for
         first: routes only priced, by length, not walked. A planning step (`Steps`): the starts its tree does not serve
