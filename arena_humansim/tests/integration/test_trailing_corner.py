@@ -38,7 +38,7 @@ def test_a_long_cane_user_turns_a_boxed_corner_without_hovering_at_it(manager_fa
     walls = [WallConfig(name=f"w{i}", start=Pose2D(x=a[0], y=a[1]), end=Pose2D(x=b[0], y=b[1])) for i, (a, b) in enumerate(WALLS)]
     agent = AgentConfig(agent_id=1, agent_type="blind_white_cane", spawn_pose=Pose2D(x=3.0, y=18.0, theta=-np.pi / 2), goal_sequence=[GOAL])
     scenario = ScenarioConfig(name="trailing_corner", simulation=SimulationParams(seed=1, dt=DT), modules=ModuleConfig(global_planner="navmesh", local_planner="sfm"), walls=walls, agents=[agent])
-    mgr = manager_factory(scenario, node_name="test_trailing_corner", extra_params=[Parameter("global_planner.lane_side", Parameter.Type.STRING, "left")])
+    mgr = manager_factory(scenario, node_name="test_trailing_corner", extra_params=[Parameter("global_planner.lane_side", Parameter.Type.STRING, "right")])
     near = 0.0
     arrived = False
     for _ in range(int(120.0 / DT)):

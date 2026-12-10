@@ -84,7 +84,7 @@ WIDEST_BODY = 0.8
 #: Code on Accessibility 2019, 4.2.1.2); wider the bodies pass anywhere. The rest are our choices.
 SIDE_WIDTH, SIDE_WIDTH_HI, SIDE_LO_RAMP, SIDE_ADULT, SIDE_GAP, SIDE_RAMP, SIDE_LEAD = 1.8, 2.0, 0.25, 0.5, 0.1, 0.5, 1.5
 #: Directional lane keeping applies inside corridors up to this width [m], sampled every `LANE_SAMPLE_STEP` [m]
-LANE_CORRIDOR_MIN, LANE_CORRIDOR_MAX, LANE_CAST_FAR, LANE_SAMPLE_STEP, LANE_TURN_RAD, LANE_WIDE_TURN_RAD, LANE_BRIDGE_M, LANE_ALONG_CORR, LANE_CORR_MIN_RUN = 2.2, 6.5, 16.0, 2.0, 0.05, 0.95, 2.2, 0.4, 3.0
+LANE_CORRIDOR_MIN, LANE_CORRIDOR_MAX, LANE_CAST_FAR, LANE_SAMPLE_STEP, LANE_TURN_RAD, LANE_WIDE_TURN_RAD, LANE_BRIDGE_M, LANE_ALONG_CORR, LANE_CORR_MIN_RUN = 2.2, 10.5, 16.0, 2.0, 0.05, 0.95, 2.2, 0.4, 3.0
 _OPEN_FAN = tuple((math.cos(math.radians(d)), math.sin(math.radians(d))) for d in (-20.0, 0.0, 20.0))
 #: Relative path slowdown increase since planning that triggers route replanning on the congestion tick, sampled every `CONGESTION_SAMPLE_STEP` [m]
 CONGESTION_REPLAN_DELTA, CONGESTION_SAMPLE_STEP = 0.30, 3.0
@@ -193,6 +193,35 @@ def _inside_polygon(points: tuple[tuple[float, float], ...], x: float, y: float)
         if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
             inside = not inside
     return inside
+
+
+def _segs_clearance(pts: np.ndarray, segs: np.ndarray) -> np.ndarray:
+    """Minimum 2D Euclidean distance from each point in `pts` to line segments `segs` (`(M, 4)`)."""
+    if not len(segs):
+        return np.full(len(pts), np.inf, dtype=np.float64)
+    a, b = segs[:, :2], segs[:, 2:]
+    ab = b - a
+    ab_sq = np.maximum((ab * ab).sum(axis=1), 1e-12)
+    t = np.clip(((pts[:, None, :] - a[None, :, :]) * ab[None, :, :]).sum(axis=2) / ab_sq[None, :], 0.0, 1.0)
+    proj = a[None, :, :] + t[..., None] * ab[None, :, :]
+    return np.hypot(pts[:, None, 0] - proj[..., 0], pts[:, None, 1] - proj[..., 1]).min(axis=1)
+
+
+def _clean_poly(polyline: np.ndarray, min_seg: float = 0.8, max_turn: float = 0.15) -> np.ndarray:
+    """Drop micro-chord interior vertices (`< min_seg`) at shallow bends (`<= max_turn`) so lateral lane shifts do not fold."""
+    if len(polyline) <= 2:
+        return polyline
+    keep = [0]
+    for i in range(1, len(polyline) - 1):
+        a, b, c = polyline[keep[-1]], polyline[i], polyline[i + 1]
+        v1, v2 = b - a, c - b
+        l1 = math.hypot(float(v1[0]), float(v1[1]))
+        l2 = math.hypot(float(v2[0]), float(v2[1]))
+        if min(l1, l2) < min_seg and abs(math.atan2(float(v1[0] * v2[1] - v1[1] * v2[0]), float(v1[0] * v2[0] + v1[1] * v2[1]))) <= max_turn:
+            continue
+        keep.append(i)
+    keep.append(len(polyline) - 1)
+    return polyline[keep]
 
 
 @attrs.define
@@ -894,10 +923,10 @@ class NavMeshPlanner(GlobalPlanner):
         return s & hit
 
     @staticmethod
-    def _shift_verified_many(router: Router, items: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]], body: float) -> list[np.ndarray | None]:
-        """Batched `_shift_verified`: move each `(points, dirs, shift)` keeping `body` clearance via `router._seg_clear`."""
+    def _solve_shifts(router: Router, items: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]], body: float) -> list[tuple[np.ndarray, np.ndarray] | None]:
+        """Batched shift solver: move each `(points, dirs, shift)` keeping `body` clearance and non-folding segments, returning `(thinned_polyline, final_shifts)`."""
         n_items = len(items)
-        out: list[np.ndarray | None] = [None] * n_items
+        out: list[tuple[np.ndarray, np.ndarray] | None] = [None] * n_items
         active: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         for idx, (pts, dirs, shift) in enumerate(items):
             s = shift.copy()
@@ -907,7 +936,7 @@ class NavMeshPlanner(GlobalPlanner):
             gap = np.diff(_along(pts))
             orig = np.diff(pts, axis=0)
             active.append((idx, pts, dirs, s, gap, orig, orig[:, 0] ** 2 + orig[:, 1] ** 2))
-        for _ in range(4):
+        for it in range(8):
             if not active:
                 break
             all_moved = [pts + s[:, None] * dirs for _, pts, dirs, s, _, _, _ in active]
@@ -930,6 +959,7 @@ class NavMeshPlanner(GlobalPlanner):
             pt_b = 0
             seg_b = 0
             next_active = []
+            floor_s = 0.05 if it >= 3 else 0.02
             for item_pos, item in enumerate(active):
                 idx, pts, dirs, s, gap, orig, orig_sq = item
                 np_i = len(pts)
@@ -954,10 +984,10 @@ class NavMeshPlanner(GlobalPlanner):
                         if np_i >= 3:
                             a, b = m[1:-1] - m[:-2], m[2:] - m[1:-1]
                             keep[1:-1] = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]) > 1e-6 * np.maximum(np.hypot(*a.T) * np.hypot(*b.T), 1e-12)
-                        out[idx] = m[keep]
+                        out[idx] = (m[keep], s)
                     continue
                 s = np.where(tight, 0.5 * s, s)
-                s[s < 0.02] = 0.0
+                s[s < floor_s] = 0.0
                 for i in range(1, np_i):
                     s[i] = min(s[i], s[i - 1] + RAMP * gap[i - 1])
                 for i in range(np_i - 2, -1, -1):
@@ -966,6 +996,11 @@ class NavMeshPlanner(GlobalPlanner):
                     next_active.append((idx, pts, dirs, s, gap, orig, orig_sq))
             active = next_active
         return out
+
+    @classmethod
+    def _shift_verified_many(cls, router: Router, items: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]], body: float) -> list[np.ndarray | None]:
+        """Batched `_shift_verified`: move each `(points, dirs, shift)` keeping `body` clearance via `router._seg_clear`."""
+        return [res[0] if res is not None else None for res in cls._solve_shifts(router, items, body)]
 
     @classmethod
     def _shift_verified(cls, router: Router, points: np.ndarray, dirs: np.ndarray, shift: np.ndarray, body: float) -> np.ndarray | None:
@@ -1755,8 +1790,9 @@ class NavMeshPlanner(GlobalPlanner):
         all_dp: np.ndarray,
         all_do: np.ndarray,
         bounds: list[int],
-    ) -> None:
-        """Disable wide outer-bend sweeping where a turn meets an open continuing corridor (3/4-way intersection)."""
+    ) -> list[np.ndarray]:
+        """Disable wide outer-bend sweeping where a turn meets an open continuing corridor (3/4-way intersection) and return those bend masks."""
+        open_masks = [np.zeros(len(s[1]), dtype=bool) for s in sampled]
         probe_orig: list[np.ndarray] = []
         probe_dirs: list[np.ndarray] = []
         probe_clusters: list[tuple[int, int, int]] = []
@@ -1778,27 +1814,44 @@ class NavMeshPlanner(GlobalPlanner):
                         probe_dirs.append(np.array([bx * c - by * s, bx * s + by * c], dtype=np.float64))
                 probe_clusters.append((s_idx, ba, bb))
         if not probe_clusters:
-            return
+            return open_masks
         probe_hits = self._guide_cast(np.asarray(probe_orig, dtype=np.float64), np.asarray(probe_dirs, dtype=np.float64), LANE_CAST_FAR)
         stride = 2 * len(_OPEN_FAN)
         for idx, (s_idx, ba, bb) in enumerate(probe_clusters):
             if float(np.max(probe_hits[idx * stride : (idx + 1) * stride])) >= LANE_CAST_FAR - 1e-9:
                 sampled[s_idx][4][ba:bb] = False
+                open_masks[s_idx][ba:bb] = True
+        return open_masks
 
-    def _lanes_many(self, router: Router, polylines: Sequence[np.ndarray], bends_only: Sequence[bool] | None = None) -> list[np.ndarray]:
-        """`_lanes` of each polyline: shift routes onto their `lane_side` half along corridors up to `LANE_CORRIDOR_MAX`
-        wide and smoothly around outer corners, keeping `body` clearance and thinning collinear runs."""
+    @staticmethod
+    def _shape_lane_want(want: np.ndarray, at: np.ndarray, d_pref: np.ndarray, body: float, wide_bend: bool, tac_near: np.ndarray | None, open_cap: np.ndarray | None = None) -> np.ndarray:
+        want = want.copy()
+        if tac_near is not None and tac_near.any():
+            want[tac_near] = 0.0
+        if open_cap is not None:
+            want = np.minimum(want, open_cap)
+        want[0] = want[-1] = 0.0
+        if not want.any():
+            return want
+        entry_slope = 0.8 if wide_bend else RAMP
+        want = _spread(want, at, 0.45 if wide_bend else RAMP)
+        if tac_near is not None and tac_near.any():
+            want[tac_near] = 0.0
+        if open_cap is not None:
+            want = np.minimum(want, open_cap)
+        max_start = np.maximum(0.0, d_pref - d_pref[0]) + entry_slope * at
+        max_end = np.maximum(0.0, d_pref - d_pref[-1]) + entry_slope * (at[-1] - at)
+        want = np.minimum(want, np.minimum(max_start, max_end))
+        want = np.minimum(want, np.maximum(0.0, d_pref - body))
+        want[0] = want[-1] = 0.0
+        return want
+
+    def _lanes_many(self, router: Router, polylines: Sequence[np.ndarray], cane_reaches: Sequence[float] | None = None) -> list[np.ndarray]:
+        """`_lanes` of each polyline: center routes onto their `lane_side` half along corridors up to `LANE_CORRIDOR_MAX`
+        wide and smoothly around enclosed outer corners, keeping `body` clearance, smoothing colonnade pullbacks, and
+        suppressing shifts within tactile guide reach."""
         out = list(polylines)
         if self._lane_side == "none" or self._lane_offset <= 0.0 or router.r < self._inflation_radius - 1e-9:
-            return out
-        if bends_only is not None and any(bends_only):
-            b_idx = [k for k, is_b in enumerate(bends_only) if is_b]
-            for k, shifted in zip(b_idx, self._lanes_bends(router, [polylines[k] for k in b_idx]), strict=True):
-                out[k] = shifted
-            non_b = [k for k, is_b in enumerate(bends_only) if not is_b]
-            if non_b:
-                for k, shifted in zip(non_b, self._lanes_many(router, [polylines[k] for k in non_b]), strict=True):
-                    out[k] = shifted
             return out
         todo = [k for k, polyline in enumerate(polylines) if len(polyline) >= 2]
         if not todo:
@@ -1809,7 +1862,7 @@ class NavMeshPlanner(GlobalPlanner):
 
         sampled: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         for k in todo:
-            pts, tans = sample(polylines[k], LANE_SAMPLE_STEP)
+            pts, tans = sample(_clean_poly(polylines[k]), LANE_SAMPLE_STEP)
             if len(pts) < 3:
                 continue
             segs = np.diff(pts, axis=0)
@@ -1845,31 +1898,70 @@ class NavMeshPlanner(GlobalPlanner):
         all_dp = self._guide_cast(all_pts, all_dirs, LANE_CAST_FAR)
         all_do = self._guide_cast(all_pts, -all_dirs, LANE_CAST_FAR)
         bounds = np.cumsum([0] + [len(s[1]) for s in sampled]).tolist()
-        self._clear_open_intersections(sampled, all_dp, all_do, bounds)
-        bends_fallback: list[int] = []
-        verify_items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+        open_masks = self._clear_open_intersections(sampled, all_dp, all_do, bounds)
+        all_gclr = _segs_clearance(all_pts, self._guide_rays().segments)
 
-        for (k, pts, dirs, bends, win_wide, at, _), a, b in zip(sampled, bounds[:-1], bounds[1:], strict=True):
+        tac_mask: np.ndarray | None = None
+        if cane_reaches is not None and len(self._tactile_segments):
+            reaches = np.concatenate([np.full(len(s[1]), float(cane_reaches[s[0]]), dtype=np.float64) for s in sampled])
+            check = reaches > 0.0
+            if check.any():
+                tac_mask = np.zeros(len(all_pts), dtype=bool)
+                tac_eps = 0.05
+                c_pts, c_dirs, c_far = all_pts[check], all_dirs[check], reaches[check] + tac_eps
+                tl = self._tactile_cast(c_pts - tac_eps * c_dirs, c_dirs, c_far)
+                tr = self._tactile_cast(c_pts + tac_eps * c_dirs, -c_dirs, c_far)
+                tac_mask[check] = (tl < c_far - 1e-9) | (tr < c_far - 1e-9)
+
+        bends_fallback: list[int] = []
+        verify_items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, np.ndarray, np.ndarray | None, np.ndarray | None]] = []
+
+        for s_idx, ((k, pts, dirs, bends, win_wide, at, _), a, b) in enumerate(zip(sampled, bounds[:-1], bounds[1:], strict=True)):
             d_pref = all_dp[a:b].copy()
             d_opp = all_do[a:b].copy()
+            g_clr = all_gclr[a:b]
+            tac_near = tac_mask[a:b] if tac_mask is not None else None
+            is_cane = cane_reaches is not None and cane_reaches[k] >= 0.0
+            corr_min = 3.2 if is_cane else LANE_CORRIDOR_MIN
+            open_b = open_masks[s_idx]
+            open_cap: np.ndarray | None = None
+            open_zone = np.zeros(len(pts), dtype=bool)
+            if open_b.any():
+                open_at = at[open_b]
+                dist_open = np.min(np.abs(at[:, None] - open_at[None, :]), axis=1)
+                open_zone = dist_open <= 2.5
+                open_cap = self._lane_offset + RAMP * np.maximum(0.0, dist_open - 2.5)
             hit_p = d_pref < LANE_CAST_FAR - 1e-9
             hit_o = d_opp < LANE_CAST_FAR - 1e-9
             gap = np.maximum(np.diff(at), 1e-9)
             w_raw = np.where(hit_p & hit_o, d_pref + d_opp, np.inf)
-            corr = self._steady_wall(d_pref, hit_p, gap) & self._steady_wall(d_opp, hit_o, gap) & (w_raw >= LANE_CORRIDOR_MIN) & (w_raw < LANE_CORRIDOR_MAX) & ~bends
-            corr_p, d_pref_b = _bridge(corr, d_pref, hit_p, at, LANE_BRIDGE_M)
-            corr_o, d_opp_b = _bridge(corr, d_opp, hit_o, at, LANE_BRIDGE_M)
+            pinch = hit_p & hit_o & (g_clr < 0.5 * np.minimum(d_pref, d_opp))
+            open_gap = (w_raw >= LANE_CORRIDOR_MAX) | pinch
+            cand = ~open_gap & ~bends & ~open_zone & (w_raw >= corr_min)
+            cand_segs = cand[:-1] & cand[1:] & (np.diff(at) > 1.0)
+            if cand_segs.any():
+                m_pts = 0.5 * (pts[:-1][cand_segs] + pts[1:][cand_segs])
+                m_dirs = dirs[:-1][cand_segs]
+                m_w = self._guide_cast(m_pts, m_dirs, LANE_CAST_FAR) + self._guide_cast(m_pts, -m_dirs, LANE_CAST_FAR)
+                bad_mid = m_w >= LANE_CORRIDOR_MAX
+                if bad_mid.any():
+                    idx_bad = np.flatnonzero(cand_segs)[bad_mid]
+                    open_gap[idx_bad] = True
+                    open_gap[idx_bad + 1] = True
+            corr = self._steady_wall(d_pref, hit_p, gap) & self._steady_wall(d_opp, hit_o, gap) & (w_raw >= corr_min) & ~open_gap & ~bends & ~open_zone
+            corr_p, d_pref_b = _bridge(corr, d_pref, hit_p & ~open_gap, at, LANE_BRIDGE_M)
+            corr_o, d_opp_b = _bridge(corr, d_opp, hit_o & ~open_gap, at, LANE_BRIDGE_M)
             w_b = d_pref_b + d_opp_b
-            corr = _runs(corr_p & corr_o & (w_b >= LANE_CORRIDOR_MIN) & (w_b < LANE_CORRIDOR_MAX), at, LANE_CORR_MIN_RUN)
+            corr = _runs(corr_p & corr_o & (w_b >= corr_min) & ~open_gap & ~open_zone, at, LANE_CORR_MIN_RUN)
             for ra, rb in _edges(corr):
-                if float(np.ptp(w_b[ra:rb])) > 1.2:
+                if float(at[rb - 1] - at[ra]) < max(LANE_CORR_MIN_RUN, float(np.median(w_b[ra:rb]))) or float(np.ptp(w_b[ra:rb])) > 1.2:
                     corr[ra:rb] = False
 
             want = np.zeros(len(pts), dtype=np.float64)
+            mid_run = 0.5 * (d_pref_b - d_opp_b) * min(1.0, scale)
             if corr.any():
-                mid = 0.5 * (d_pref_b - d_opp_b)
-                leg_lane = np.minimum(self._lane_offset, 0.25 * w_b * min(1.0, scale))
-                leg_shift = np.maximum(0.0, mid * min(1.0, scale) + leg_lane)
+                leg_lane = 0.25 * w_b * min(1.0, scale)
+                leg_shift = np.maximum(0.0, mid_run + leg_lane)
                 want = np.where(corr & ~bends, leg_shift, want)
 
             wide_bend = False
@@ -1886,7 +1978,7 @@ class NavMeshPlanner(GlobalPlanner):
                         if near_c.any():
                             cw = float(np.max(c_w[near_c]))
                             bend_w[bi] = cw
-                            corr_cap[bi] = max(0.0, 0.5 * (float(d_pref[bi]) - float(d_opp[bi]))) + min(self._lane_offset, 0.25 * cw * min(1.0, scale))
+                            corr_cap[bi] = max(0.0, 0.5 * (float(d_pref[bi]) - float(d_opp[bi]))) + 0.25 * cw * min(1.0, scale)
                 wide_w = np.where(win_wide, np.clip((bend_w - 3.2) / 0.8, 0.0, 1.0), 0.0)
                 wide_bend = bool((wide_w > 0.0).any())
                 bend_lane = np.minimum(0.30 * bend_w, 2.0)
@@ -1901,24 +1993,67 @@ class NavMeshPlanner(GlobalPlanner):
                 want = np.where(bends & (d_pref > body + 0.05), np.maximum(want, bend_shift), want)
 
             if not corr.any() and not wide_bend:
-                bends_fallback.append(k)
+                if tac_near is None or not tac_near.any():
+                    bends_fallback.append(k)
                 continue
-            want[0] = want[-1] = 0.0
-            if not want.any():
-                continue
-            entry_slope = 0.8 if wide_bend else RAMP
-            want = _spread(want, at, 0.45 if wide_bend else RAMP)
-            max_start = np.maximum(0.0, d_pref - d_pref[0]) + entry_slope * at
-            max_end = np.maximum(0.0, d_pref - d_pref[-1]) + entry_slope * (at[-1] - at)
-            want = np.minimum(want, np.minimum(max_start, max_end))
-            want = np.minimum(want, np.maximum(0.0, d_pref - body))
-            want[0] = want[-1] = 0.0
-            if want.any():
-                verify_items.append((k, pts, dirs, want))
+            want_pre = want.copy()
+            want_shaped = self._shape_lane_want(want_pre, at, d_pref, body, wide_bend, tac_near, open_cap)
+            if want_shaped.any():
+                verify_items.append((k, pts, dirs, want_shaped, want_pre, corr, bends, mid_run, at, wide_bend, d_pref, tac_near, open_cap))
         if verify_items:
-            for (k, _, _, _), moved in zip(verify_items, self._shift_verified_many(router, [(p, d, w) for _, p, d, w in verify_items], body), strict=True):
-                if moved is not None:
-                    out[k] = moved
+            solved = self._solve_shifts(router, [(item[1], item[2], item[3]) for item in verify_items], body)
+            reverify: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]] = []
+            for item, res in zip(verify_items, solved, strict=True):
+                if res is None:
+                    continue
+                k, pts, dirs, want_shaped, want_pre, corr, bends, mid_run, at, wide_bend, d_pref, tac_near, open_cap = item
+                moved, s = res
+                out[k] = moved
+                if not corr.any():
+                    continue
+                want_flat = want_pre.copy()
+                want_outer = want_pre.copy()
+                changed = False
+                try_outer = False
+                for ra, rb in _edges(corr):
+                    uncapped = (np.abs(want_shaped[ra:rb] - want_pre[ra:rb]) < 0.05) & (want_pre[ra:rb] > 0.1)
+                    pulled = uncapped & (s[ra:rb] < want_shaped[ra:rb] - 0.15)
+                    if not pulled.any():
+                        continue
+                    off_s = s[ra:rb] - mid_run[ra:rb]
+                    lane_cap = max(0.0, float(off_s[pulled].min()))
+                    if float(off_s[uncapped].max()) - lane_cap > 0.25:
+                        want_flat[ra:rb] = np.where(~bends[ra:rb], np.maximum(0.0, mid_run[ra:rb] + lane_cap), want_flat[ra:rb])
+                        changed = True
+                        # When an interior colonnade pinches 0.25*w inward but an outer bay has >= 1.5 m clear of walls, prefer the outer bay
+                        w_est_run = want_pre[ra:rb] - mid_run[ra:rb]
+                        outer_off = np.minimum(1.48 * w_est_run, np.maximum(0.0, d_pref[ra:rb] - body - 0.5 - mid_run[ra:rb]))
+                        if float(np.median(outer_off)) >= float(np.median(w_est_run)) + 0.5:
+                            want_outer[ra:rb] = np.where(~bends[ra:rb], np.maximum(0.0, mid_run[ra:rb] + outer_off), want_outer[ra:rb])
+                            try_outer = True
+                if changed:
+                    shaped_flat = self._shape_lane_want(want_flat, at, d_pref, body, wide_bend, tac_near, open_cap)
+                    shaped_out = self._shape_lane_want(want_outer, at, d_pref, body, wide_bend, tac_near, open_cap) if try_outer else None
+                    if shaped_out is not None and shaped_out.any():
+                        reverify.append((k, pts, dirs, shaped_out, shaped_flat if shaped_flat.any() else None, mid_run))
+                    elif shaped_flat.any():
+                        reverify.append((k, pts, dirs, shaped_flat, None, mid_run))
+            if reverify:
+                out_res = self._solve_shifts(router, [(p, d, w) for _, p, d, w, _, _ in reverify], body)
+                fallback: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+                for (k, pts, dirs, w_try, w_fb, mid_run), res2 in zip(reverify, out_res, strict=True):
+                    if w_fb is not None:
+                        ok = res2 is not None and float((res2[1] - mid_run)[w_try > 0.1].min(initial=0.0)) >= 0.70 * float((w_try - mid_run)[w_try > 0.1].min(initial=0.0))
+                        if ok and res2 is not None:
+                            out[k] = res2[0]
+                        else:
+                            fallback.append((k, pts, dirs, w_fb))
+                    elif res2 is not None:
+                        out[k] = res2[0]
+                if fallback:
+                    for (k, _, _, _), res_fb in zip(fallback, self._solve_shifts(router, [(p, d, w) for _, p, d, w in fallback], body), strict=True):
+                        if res_fb is not None:
+                            out[k] = res_fb[0]
         if bends_fallback:
             for k, shifted in zip(bends_fallback, self._lanes_bends(router, [polylines[k] for k in bends_fallback]), strict=True):
                 out[k] = shifted
@@ -2378,9 +2513,9 @@ class NavMeshPlanner(GlobalPlanner):
                     routes[k] = route
         polylines: list[np.ndarray | None] = [None] * len(entries)
         found = [(int(i), self._rejoin(router, starts[i], goal, route[0]) if beyond[i] else route[0]) for i, route in zip(np.nonzero(~direct)[0], routes, strict=True) if route is not None]
-        lane_in = [(i, polyline, not self._pricing and entries[i][0] in self._manners) for i, polyline in found if self._pricing or entries[i][0] not in self._manners or self._manners[entries[i][0]][0].active]
+        lane_in = [(i, polyline, self._manners[entries[i][0]][0].reach if (not self._pricing and entries[i][0] in self._manners) else -1.0) for i, polyline in found if self._pricing or entries[i][0] not in self._manners or self._manners[entries[i][0]][0].active]
         passage_only = [(i, polyline) for i, polyline in found if not self._pricing and entries[i][0] in self._manners and not self._manners[entries[i][0]][0].active]
-        for (i, _, _), polyline in zip(lane_in, self._lanes_many(router, [p for _, p, _ in lane_in], [b for _, _, b in lane_in]), strict=True):
+        for (i, _, _), polyline in zip(lane_in, self._lanes_many(router, [p for _, p, _ in lane_in], [r for _, _, r in lane_in]), strict=True):
             polylines[i] = polyline
         for i, polyline in passage_only:
             polylines[i] = polyline
