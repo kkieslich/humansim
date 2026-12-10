@@ -15,7 +15,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
 from arena_humansim.utils.directional_lanes import LaneField
-from arena_humansim.utils.funnel import funnel, polyline
+from arena_humansim.utils.funnel import ARC_SAG, funnel, polyline
 from arena_humansim.utils.mesh import CELL, TOL, Mesh, SegIndex, _cross, _expand, _pt_seg, _seg_seg
 
 VERIFY_EPS = 5e-3  # accepted shortfall below r
@@ -516,6 +516,9 @@ class Router:
             raise ValueError("radius above the width cap of this mesh")
         self.mesh = mesh
         self.r = radius
+        #: a funnelled route keeps the radius from the walls up to this: rounding (`VERIFY_EPS`) and the sag of its arcs
+        #: round the corners it wraps, a share of the radius (`ARC_SAG`; above 5 mm from a radius of 0.52 m)
+        self.slack = VERIFY_EPS + ARC_SAG * radius
         self.comfort = max(comfort_radius, radius)
         self._rho: np.ndarray | None = None
         if comfort_radius > radius:
@@ -800,7 +803,7 @@ class Router:
     def _violation(self, poly: np.ndarray) -> dict | None:
         P = self.mesh.P
         out, worst = self._seg_clear(poly[:-1], poly[1:], np.zeros(len(poly) - 1, np.int64), 1, self.r)
-        if out[0] >= self.r - VERIFY_EPS:
+        if out[0] >= self.r - self.slack:
             return None
         assert worst is not None
         p0, p1, wj, _ = worst
@@ -1571,7 +1574,7 @@ class Router:
             elif have:
                 clear = self._clear_many([poly for poly in soft if poly is not None])
                 for k, c in zip(have, clear, strict=True):
-                    if c >= self.r - VERIFY_EPS:
+                    if c >= self.r - self.slack:
                         out[todo[k]] = (soft[k], evs[k]["ch"])
             keep = [k for k, i in enumerate(todo) if out[i] is None]
             todo, evs = [todo[k] for k in keep], [evs[k] for k in keep]
@@ -1584,7 +1587,7 @@ class Router:
             polys = [self._pull(starts[i], g, ev) for i, ev in zip(todo, evs, strict=True)]
             clear = self._clear_many(polys)
             for i, ev, poly, c in zip(todo, evs, polys, clear, strict=True):
-                if c >= self.r - VERIFY_EPS:
+                if c >= self.r - self.slack:
                     out[i] = (poly, ev["ch"])
                     continue
                 fixed, _ = self._string_pull(starts[i], g, ev, first=poly)

@@ -390,3 +390,20 @@ def test_a_congested_route_that_turned_back_at_many_places_is_found() -> None:
         assert router._clear_many([route[0]])[0] >= r - VERIFY_EPS
         many = router.plan_many(z["start"][None], z["goal"])[0]
         assert many is not None and many[0].tobytes() == route[0].tobytes()
+
+
+@pytest.mark.parametrize("dy", [-0.6, -0.3, 0.0, 0.3, 0.6])
+@pytest.mark.parametrize("dx", [-0.6, -0.3, 0.0, 0.3, 0.6])
+def test_a_wheelchair_route_wraps_a_square_corner_without_a_detour(dx: float, dy: float) -> None:
+    # a 0.6 m clearance: the arc round the corner dips into its disc by up to `ARC_SAG` of the radius, more than the
+    # rounding allowance alone, and a route that verification refused for that searched other channels (`Router.slack`)
+    walls: Segments = [((0.0, 0.0), (10.0, 0.0)), ((10.0, 0.0), (10.0, 10.0)), ((0.0, 3.0), (7.0, 3.0)), ((7.0, 3.0), (7.0, 10.0)), ((0.0, 0.0), (0.0, 3.0)), ((7.0, 10.0), (10.0, 10.0))]
+    router = Router(Mesh.build(np.array(walls).reshape(-1, 4), 2.0), 0.6, 0.6)
+    start, goal = (1.5, 1.5 + dy), (8.5 + dx, 8.5)
+    route = router.plan(np.array(start), np.array(goal))
+    assert route is not None
+    poly = route[0]
+    assert wall_clearance(_samples(poly), walls).min() >= 0.6 - router.slack - 1e-6
+    corner = np.array([7.0, 3.0])
+    # no longer than through the corner point and once round the corner's disc
+    assert np.hypot(*np.diff(poly, axis=0).T).sum() <= np.hypot(*(corner - start)) + np.hypot(*(goal - corner)) + 0.6 * np.pi / 2

@@ -8,6 +8,9 @@ import numpy as np
 
 ARC_STEP = math.pi / 8  # max turn per arc waypoint
 TURN_TOL = 0.1  # accepted turn against the side of a corner [rad]
+#: The most a polyline's legs and chords dip into a corner's disc, as a share of its radius (`polyline`: its arc
+#: waypoints balance that sag against their overshoot outside the disc)
+ARC_SAG = (1.0 - math.cos(ARC_STEP / 2)) / (1.0 + math.cos(ARC_STEP / 2))
 
 Vec = tuple[float, float]
 Corner = tuple[float, float, float, float]

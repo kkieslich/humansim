@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pytest
 
-from arena_humansim.utils.funnel import ARC_STEP, Corner, _beyond, _reach, _tangent, funnel, polyline
+from arena_humansim.utils.funnel import ARC_SAG, Corner, _beyond, _reach, _tangent, funnel, polyline
 
 Point = tuple[float, float]
 
@@ -139,10 +139,6 @@ def _pillar_and_corner(n: int = 64, radius: float = 0.35) -> tuple[list[Point], 
     return pillar, corner, [(p, wall) for p in pillar[:5]] + [(p, corner) for p in pillar[4:]]
 
 
-#: the most a polyline dips into a wrapped disc, as a share of its radius
-_SAG = (1.0 - math.cos(ARC_STEP / 2)) / (1.0 + math.cos(ARC_STEP / 2))
-
-
 def _clearance(poly: np.ndarray, q: Point) -> float:
     a, b = poly[:-1], poly[1:]
     d = b - a
@@ -157,8 +153,8 @@ def test_a_disc_across_the_leg_to_the_opposite_corner_is_wrapped_first() -> None
     rho = 0.6
     pillar, corner, portals = _pillar_and_corner()
     poly = polyline(_taut((-1.0, 0.0), (4.5, -20.0), portals, rho=rho))
-    assert min(_clearance(poly, p) for p in pillar) >= rho * (1.0 - _SAG) - 1e-9
-    assert _clearance(poly, corner) >= rho * (1.0 - _SAG) - 1e-9
+    assert min(_clearance(poly, p) for p in pillar) >= rho * (1.0 - ARC_SAG) - 1e-9
+    assert _clearance(poly, corner) >= rho * (1.0 - ARC_SAG) - 1e-9
 
 
 def test_a_disc_beyond_the_opposite_corner_still_turns_the_path_there() -> None:
@@ -167,3 +163,12 @@ def test_a_disc_beyond_the_opposite_corner_still_turns_the_path_there() -> None:
     pillar, corner, portals = _pillar_and_corner()
     corners = _taut((-5.9, 2.75), (4.5, -20.0), portals, rho=rho)
     assert _xy(corners) == [(-5.9, 2.75), corner, (4.5, -20.0)]
+
+
+@pytest.mark.parametrize("turn", np.linspace(0.1, 2.6, 26).tolist())
+def test_polyline_legs_dip_into_a_wrapped_disc_by_at_most_arc_sag(turn: float) -> None:
+    # a wheelchair's clearance: the sag (5.8 mm) is more than the router's rounding allowance alone (`Router.slack`)
+    rho = 0.6
+    end = (1.0 + 2.0 * math.cos(turn), rho + 2.0 * math.sin(turn))
+    poly = polyline([(0.0, 0.0, 0.0, 0.0), (1.0, rho, -1.0, rho), (end[0], end[1], 0.0, 0.0)])
+    assert _clearance(poly, (1.0, rho)) >= rho * (1.0 - ARC_SAG) - 1e-12
