@@ -583,6 +583,9 @@ class Router:
         t = along / np.maximum(mesh.e_len[edge], TOL)
         self._s_edge, self._s_t, self._s_cnt, self._s_ptr, self._s_line, self._s_frame = edge, t, cnt, ptr, line, frame
         self._xy = mesh.P[mesh.ea[edge]] + t[:, None] * (mesh.P[mesh.eb[edge]] - mesh.P[mesh.ea[edge]])
+        #: per node of the step graph (`_graph`: crossing point `n` with the walker on side `s` of its edge is node
+        #: `2 * n + s`) its mesh edge and position
+        self._n_edge, self._n_xy = np.repeat(edge, 2), np.repeat(self._xy, 2, axis=0)
 
     def set_blocked(self, edges: np.ndarray) -> None:
         """Treat exactly these free mesh edges as walls."""
@@ -628,7 +631,7 @@ class Router:
         how many threads, the trees are built."""
         assert self._topology is not None and self._slow is not None
         src, dst, base, t_order = self._topology
-        slow, s_edge, t_indptr, t_indices = self._slow, self._s_edge, self._t_indptr, self._t_indices
+        slow, s_edge, t_indptr, t_indices = self._slow, self._n_edge, self._t_indptr, self._t_indices
         lock, box = threading.Lock(), []
 
         def weights(here: bool = False) -> np.ndarray:
@@ -696,7 +699,15 @@ class Router:
     def _graph(self) -> None:
         """The step graph over the crossing points, weighted by length, congestion and lanes. Its steps, their order,
         the lane factors and the components depend only on the radius, the blocked edges and the lanes (`_topology`): a
-        congestion update (every `congestion_interval` on every router) only weighs them again (`_weights`)."""
+        congestion update (every `congestion_interval` on every router) only weighs them again (`_weights`).
+
+        A node is a crossing point with the side of its mesh edge the walker is on (`2 * n + side`, side 0 the edge's
+        triangle `e_t0`, 1 `e_t1`), and a step leaves it only into the triangle on that side, so no path crosses an edge
+        and turns back into the triangle it came from: a channel the funnel cannot walk. With nodes for the points
+        alone, such paths come cheaper wherever the step weights break the triangle inequality between a triangle's
+        edges (congestion and lanes at the steps' ends: a step touching a less crowded edge and turning back costs less
+        than the straight one), and wherever a taut path runs along a long edge (a sliver's), between points of one edge
+        that have no step between them."""
         mesh = self.mesh
         N = len(self._s_edge)
         self._data = self._t_data = None
@@ -716,6 +727,9 @@ class Router:
         src, dst = np.concatenate([ia, ib]), np.concatenate([ib, ia])
         order, indptr = _stable_order(src, N)
         src, dst = src[order], dst[order]
+        # components of the crossing points, both sides of a point in one: a start and a goal in one triangle enter it
+        # from its edges' two sides
+        _, comp = connected_components(csr_matrix((np.ones(len(src)), dst, indptr), shape=(N, N)), directed=False)
         # a step's lane share: the mean of its two ends' along its direction (`LaneField.wrong_side`)
         if self._lanes is not None and self._lane_g is not None and self._lane_t is not None and self._lane_w is not None:
             g, t, w, side = self._lane_g, self._lane_t, self._lane_w, self._lanes.side
@@ -723,10 +737,17 @@ class Router:
             g, t, w, side = np.zeros((N, 2)), np.zeros((N, 2)), np.zeros(N), 1.0
         base = np.empty(len(src))
         _step_costs(self._xy, src, dst, g, t, w, side, self.r, self._lane_weight, TOL, base)
-        _, comp = connected_components(csr_matrix((np.ones(len(src)), dst, indptr), shape=(N, N)), directed=False)
-        t_order, t_indptr = _stable_order(dst, N)
+        # the step runs in the triangle its two edges share: from that side of its first point's edge, out of it across
+        # its second point's
+        ea, eb = self._s_edge[src], self._s_edge[dst]
+        a0, a1, b0, b1 = mesh.e_t0[ea], mesh.e_t1[ea], mesh.e_t0[eb], mesh.e_t1[eb]
+        tri = np.where((a0 >= 0) & ((a0 == b0) | (a0 == b1)), a0, a1)
+        src, dst = 2 * src + (tri != a0), 2 * dst + (tri == b0)
+        order, indptr = _stable_order(src, 2 * N)
+        src, dst, base = src[order], dst[order], base[order]
+        t_order, t_indptr = _stable_order(dst, 2 * N)
         self._topology = (src, dst, base, t_order)
-        self._indptr, self._indices, self._comp = indptr, dst, comp
+        self._indptr, self._indices, self._comp = indptr, dst, np.repeat(comp, 2)
         self._t_indptr, self._t_indices = t_indptr, src[t_order]
 
     def _weights(self, transposed: bool = False) -> np.ndarray:
@@ -744,7 +765,7 @@ class Router:
             hit = base[t_order] if transposed else base
         else:
             hit = np.empty(len(base))
-            _weigh(base, src, dst, self._s_edge, self._slow, t_order if transposed else np.zeros(0, np.int64), hit)
+            _weigh(base, src, dst, self._n_edge, self._slow, t_order if transposed else np.zeros(0, np.int64), hit)
         if transposed:
             self._t_data = hit
         else:
@@ -793,7 +814,7 @@ class Router:
         """The channel of a crossing-point path as funnel events, its passages narrowed to the path's lanes (`_narrow`).
         On a channel that turns back on itself returns (None, portal index to ban)."""
         mesh = self.mesh
-        nodes = np.asarray(path, dtype=np.int64)
+        nodes = np.asarray(path, dtype=np.int64) >> 1  # the crossing points of the graph's nodes
         ch = self._s_edge[nodes] if len(nodes) else nodes
         if not len(ch):
             if ts != tg:
@@ -990,7 +1011,8 @@ class Router:
     def _terminals(self, pts: np.ndarray, goal: np.ndarray | bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Validity, triangle and the crossing points of its passable edges (n, K) with their costs for query points,
         unused slots -1 at inf: the straight leg's length, with lanes priced like a step (from the point to the crossing
-        point, or from it to the point where `goal` marks the point a goal)."""
+        point, or from it to the point where `goal` marks the point a goal). The crossing points as nodes of the step
+        graph (`_graph`): on the far side of their edge from the point, or on its side for a goal."""
         mesh = self.mesh
         pts = np.atleast_2d(pts)
         n = len(pts)
@@ -1017,6 +1039,9 @@ class Router:
                 here = self._lanes.wrong_side(g[row], tt[row], w[row], unit, self.r)
                 length = length * (1.0 + self._lane_weight * 0.5 * (here + self._wrong(node, unit)))
             cost[row, col] = length
+            # the graph node: across the edge, out of the point's triangle, or into a goal's
+            into = np.broadcast_to(np.asarray(goal, dtype=bool), (n,))[row]
+            nodes[row, col] = 2 * node + ((self.mesh.e_t0[self._s_edge[node]] == t[row]) != into)
         return ok, t, nodes, cost
 
     def _astar(self, g: np.ndarray, snodes: dict[int, float], gnodes: dict[int, float], banned: set[tuple[int, int]] | None, cap: int = 0, avoid: dict[int, float] | None = None) -> list[int] | None:
@@ -1038,7 +1063,7 @@ class Router:
         if avoid:
             price = np.ones(E)
             price[np.fromiter(avoid.keys(), np.int64, len(avoid))] = np.fromiter(avoid.values(), np.float64, len(avoid))
-        return (self._indptr, self._indices, self._weights(), self._xy, self._s_edge, float(g[0]), float(g[1]), sn, sc, gn, gc, keys, E, price, bool(avoid), int(cap))
+        return (self._indptr, self._indices, self._weights(), self._n_xy, self._n_edge, float(g[0]), float(g[1]), sn, sc, gn, gc, keys, E, price, bool(avoid), int(cap))
 
     def _route(self, s: np.ndarray, g: np.ndarray, ts: int, tg: int, snodes: dict[int, float], gnodes: dict[int, float], path: list[int] | None = None, avoid: dict[int, float] | None = None) -> Route | None:
         """String-pull the channel of a crossing-point path. On an unrepairable violation ban the offending traversal and
@@ -1067,7 +1092,7 @@ class Router:
             elif hint >= len(path):
                 gnodes.pop(path[-1], None)
             else:
-                a, b = int(self._s_edge[path[hint - 1]]), int(self._s_edge[path[hint]])
+                a, b = int(self._n_edge[path[hint - 1]]), int(self._n_edge[path[hint]])
                 banned.add((a, b))
                 banned.add((b, a))
             path = None
@@ -1105,7 +1130,7 @@ class Router:
         return hit[2].result()
 
     def _walk(self, pred: np.ndarray, first: int) -> list[int]:
-        path, m, N = [], int(first), len(self._s_edge)
+        path, m, N = [], int(first), len(self._n_edge)
         while m != N:
             path.append(m)
             m = int(pred[m])
@@ -1132,7 +1157,7 @@ class Router:
         if not ok[0] or not use.any():
             return None
         mesh = self.mesh
-        e = np.unique(self._s_edge[np.isin(self._comp, self._comp[nodes[0][use]])])
+        e = np.unique(self._n_edge[np.isin(self._comp, self._comp[nodes[0][use]])])
         e = e[self._open[e]]
         tris = np.unique(np.concatenate([mesh.e_t0[e], mesh.e_t1[e], t]))
         V = mesh.P[mesh.V[tris[tris >= 0]]]
@@ -1385,7 +1410,9 @@ class Router:
         # the starts whose own plan (`plan_batch`, all at the end) takes over: in the goal's triangle, or whose channel
         # turns back on itself or cannot be funnelled clear of the walls
         todo, evs, again = [], [], {}
-        for i in np.nonzero(ok & np.isfinite(reach))[0]:
+        # a start in the goal's triangle leaves it across an edge and the goal enters it across one, two nodes apart
+        # (`_graph`): it plans on its own wherever it has crossing points
+        for i in np.nonzero(ok & (np.isfinite(reach) | (ts == gt[0]) & np.isfinite(cost).any(axis=1)))[0]:
             if out[i] is not None:
                 continue
             if ts[i] == gt[0]:
