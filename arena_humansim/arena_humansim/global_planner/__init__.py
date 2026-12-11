@@ -573,16 +573,24 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         self._path_cache.clear()
 
     def forget_agents(self) -> None:
-        """Drop every agent's cached path and goal: the next crowd reuses the ids from 1, and an entry left behind would
-        hand a new agent the path and progress of the agent that had its id in the previous episode."""
+        """Forget the crowd: the planner is as it was before the first walker, with its map and settings. The next crowd
+        reuses the ids from 1, and an entry left behind would hand a new agent the path and progress of the agent that had
+        its id before; a count left behind would let the new crowd's routes depend on how long the planner ran before it."""
         self._path_cache.clear()
         self._cached_results = {}
+        self._radii = {}
+        self._tick = 0
         self._progress.clear()
         self._stuck.clear()
         self.stall_replans.clear()
+        self._robots = {}
         self._blockers.clear()
         self._waited.clear()
         self._robot_since.clear()
+        self._unroutable = []
+        self._unroutable_told.clear()
+        self._unroutable_first.clear()
+        self.stood.clear()
 
     def prepare(self, climbs: Sequence[str] | None, radii: Sequence[float]) -> None:
         """Build now what agents that climb the stair kinds `climbs` (None: every kind) with body radii `radii` will plan
