@@ -381,7 +381,6 @@ class NavMeshPlanner(GlobalPlanner):
         self._claims: dict[int, tuple[float, float, int]] = {}
         self._commands: dict[int, PassageCommand] = {}
         self._gives_way: set[tuple[int, int]] = set()
-        self._ray_grid: tuple[list, WallGrid] | None = None
         self._guide_grid: tuple[list, WallGrid] | None = None
         self._tactile_grid: tuple[np.ndarray, WallGrid] | None = None
         #: the wall ends no other wall meets (`_free_ends`), for the walls they were found on
@@ -877,12 +876,6 @@ class NavMeshPlanner(GlobalPlanner):
         if self._tactile_grid is None or self._tactile_grid[0] is not self._tactile_segments:
             self._tactile_grid = (self._tactile_segments, WallGrid(self._tactile_segments))
         return self._tactile_grid[1]
-
-    def _rays(self) -> WallGrid:
-        """The grid `_cast` casts on, for the current walls."""
-        if self._ray_grid is None or self._ray_grid[0] is not self._wall_segments:
-            self._ray_grid = (self._wall_segments, WallGrid(self._wall_segments))
-        return self._ray_grid[1]
 
     def _guide_rays(self) -> WallGrid:
         """WallGrid of shoreline guide walls, excluding only topologically closed detached interior obstacle islands

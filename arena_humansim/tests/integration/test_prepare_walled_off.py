@@ -3,14 +3,18 @@ then: the first route of the first wheelchair user builds nothing within a tick.
 
 Before, both were built on first use, within the tick that spawned the first wheelchair user: on the walkway world
 (smu_link_full_v2__layout_d837888b) the walled-off mesh took 2.6 s, the crowd fell 2.35 s behind its clock and the
-episode was flagged. The world is the north stair of the T junction of smu_link_full_v3 (as test_navmesh_stair_halves);
-every mesh and router build here sleeps, so one within a tick shows as a tick over its budget."""
+episode was flagged. The world is the north stair of the T junction of smu_link_full_v3 (as test_navmesh_stair_halves).
+
+What a tick builds is counted, not timed: how long a tick takes on the wall clock says more about what else the machine
+runs. Beside other busy processes numba's OpenMP threads wait for each other at the end of every parallel kernel, and a
+tick of 6 ms that builds nothing takes up to 150 ms."""
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
+import numba
+import numpy as np
 import pytest
 from arena_humansim.core.agent_manager import AgentManager
 from arena_humansim.core.agents.types import AgentType
@@ -20,14 +24,13 @@ from arena_humansim_msgs.msg import AgentTemplate, RateKeyframe, Shape, SinkAffi
 from arena_humansim_msgs.srv import AddSink, AddSource, AddWalls, RemoveWalls, ResetSimulation, SetTeleportZones
 from geometry_msgs.msg import Point32
 from geometry_msgs.msg import Pose2D as Pose2DMsg
+from numba.core.dispatcher import Dispatcher
 
 from tests._lane_messages import walls_request
 from tests.unit.test_navmesh_stair_halves import BOX, GATES, HALVES, START, WALLS
 
 #: a wheelchair user's type (as config/agent_types/wheelchair_manual.yaml: no stairs, its own local planner)
 WHEELCHAIR = "wheelchair_test"
-#: every mesh and router build takes this much longer [s]: more than a tick's budget
-SLOW_BUILD = 0.08
 GOAL = (119.0, 46.0)
 PAIRS = {
     "stairs_t_junction_north_upper_top": "stairs_t_junction_north_upper_bottom",
@@ -38,36 +41,48 @@ PAIRS = {
 
 
 class _Builds:
-    """Counts the mesh and router builds, those within a tick apart, each slowed by `SLOW_BUILD`."""
+    """The names of what was built within a tick: meshes, routers and their step graphs, ray grids, planners and numba
+    specializations (compiled or loaded from numba's cache)."""
 
     def __init__(self) -> None:
-        self.total = 0
-        self.in_tick = 0
+        self.in_tick: list[str] = []
         self.ticking = False
 
-    def note(self) -> None:
-        self.total += 1
-        self.in_tick += self.ticking
-        time.sleep(SLOW_BUILD)
+    def note(self, what: str) -> None:
+        if self.ticking:
+            self.in_tick.append(what)
 
 
 @pytest.fixture
-def builds(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Builds]:
+def builds(monkeypatch: pytest.MonkeyPatch) -> _Builds:
     counter = _Builds()
-    build, router = navmesh.Mesh.build.__func__, navmesh.Router  # pyright: ignore[reportFunctionMemberAccess]
 
-    def slow_build(cls: type, *args: object, **kwargs: object) -> object:
-        counter.note()
-        return build(cls, *args, **kwargs)
+    def counted(what: str, owner: type, name: str) -> None:
+        original = owner.__dict__[name]
+        call = original.__func__ if isinstance(original, classmethod) else original
 
-    class SlowRouter(router):  # pyright: ignore[reportGeneralTypeIssues, reportUntypedBaseClass]
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            counter.note()
-            super().__init__(*args, **kwargs)
+        def wrapper(*args: object, **kwargs: object) -> object:
+            counter.note(what)
+            return call(*args, **kwargs)
 
-    monkeypatch.setattr(navmesh.Mesh, "build", classmethod(slow_build))
-    monkeypatch.setattr(navmesh, "Router", SlowRouter)
-    yield counter
+        monkeypatch.setattr(owner, name, classmethod(wrapper) if isinstance(original, classmethod) else wrapper)
+
+    counted("mesh", navmesh.Mesh, "build")
+    counted("router", navmesh.Router, "__init__")
+    counted("step graph", navmesh.Router, "_graph")
+    counted("ray grid", navmesh.WallGrid, "__init__")
+    counted("planner", AgentManager, "_attach_late")
+    compile_ = Dispatcher.compile
+
+    def counted_compile(self: Dispatcher, sig: object) -> object:
+        known = len(self.overloads)
+        entry = compile_(self, sig)
+        if len(self.overloads) > known:
+            counter.note(f"numba {self.py_func.__qualname__}")
+        return entry
+
+    monkeypatch.setattr(Dispatcher, "compile", counted_compile)
+    return counter
 
 
 def _zone(name: str, footprint: tuple[tuple[float, float], ...]) -> TeleportZone:
@@ -138,18 +153,14 @@ def _nogo_builds(mgr: AgentManager) -> int:
     return len(_navmesh(mgr).nogo_builds)
 
 
-def _tick_until_routed(mgr: AgentManager, builds: _Builds, ticks: int = 60) -> float:
-    """Tick until a wheelchair user walks its route; the longest tick [s]."""
-    longest = 0.0
+def _tick_until_routed(mgr: AgentManager, builds: _Builds, ticks: int = 60) -> None:
+    """Tick until a wheelchair user walks its route."""
     for _ in range(ticks):
         builds.ticking = True
-        began = time.perf_counter()
         mgr.tick()
-        longest = max(longest, time.perf_counter() - began)
         builds.ticking = False
     assert any(a.params.name == WHEELCHAIR for a in mgr._agents.values())
     assert mgr._global_planner.get_cached_paths()
-    return longest
 
 
 def test_a_wheelchair_source_builds_the_walled_off_mesh_before_the_clock(stair_world: AgentManager, builds: _Builds) -> None:
@@ -158,10 +169,9 @@ def test_a_wheelchair_source_builds_the_walled_off_mesh_before_the_clock(stair_w
     assert mgr._add_source_callback(AddSource.Request(source=_source(WHEELCHAIR)), AddSource.Response()).success
     assert _nogo_builds(mgr) == 1
     assert "hsfm" in mgr._policy_name_to_idx
-    longest = _tick_until_routed(mgr, builds)
-    assert builds.in_tick == 0
+    _tick_until_routed(mgr, builds)
+    assert builds.in_tick == []
     assert _nogo_builds(mgr) == 1
-    assert longest < mgr._dt
 
 
 def test_without_the_source_the_first_wheelchair_route_builds_within_a_tick(stair_world: AgentManager, builds: _Builds) -> None:
@@ -171,9 +181,31 @@ def test_without_the_source_the_first_wheelchair_route_builds_within_a_tick(stai
     mgr._prepared_types.clear()
     _navmesh(mgr).forget_prepared()
     _navmesh(mgr)._nogo.clear()
-    longest = _tick_until_routed(mgr, builds)
-    assert builds.in_tick >= 1
-    assert longest > mgr._dt
+    _tick_until_routed(mgr, builds)
+    assert {"mesh", "router", "step graph"} <= set(builds.in_tick)
+
+
+def test_every_build_within_a_tick_is_counted(stair_world: AgentManager, builds: _Builds) -> None:
+    """The checks can fail for the other builds too: a planner, a ray grid or a numba kernel first used in a tick."""
+    mgr = stair_world
+
+    @numba.njit
+    def kernel(x: float) -> float:
+        return x + 1.0
+
+    assert "hsfm" not in mgr._policy_name_to_idx
+    kernel_name = f"numba {kernel.py_func.__qualname__}"
+    builds.ticking = True
+    mgr._resolve_policy_idx("hsfm")
+    navmesh.WallGrid([])
+    kernel(1.0)
+    assert {"planner", "ray grid", kernel_name} <= set(builds.in_tick)
+    builds.in_tick.clear()
+    mgr._resolve_policy_idx("hsfm")
+    kernel(2.0)
+    assert builds.in_tick == []
+    kernel(np.float32(2.0))  # another argument type is another specialization
+    assert builds.in_tick == [kernel_name]
 
 
 def test_the_prepared_world_stays_warm_through_a_soft_reset_and_new_walls(stair_world: AgentManager, builds: _Builds) -> None:
@@ -186,9 +218,8 @@ def test_the_prepared_world_stays_warm_through_a_soft_reset_and_new_walls(stair_
     assert _nogo_builds(mgr) == 1
     assert mgr._remove_walls_callback(RemoveWalls.Request(names=["w0"]), RemoveWalls.Response()).success
     assert _nogo_builds(mgr) == 2
-    longest = _tick_until_routed(mgr, builds)
-    assert builds.in_tick == 0
-    assert longest < mgr._dt
+    _tick_until_routed(mgr, builds)
+    assert builds.in_tick == []
 
 
 def test_a_hard_reset_forgets_what_was_prepared(stair_world: AgentManager) -> None:
