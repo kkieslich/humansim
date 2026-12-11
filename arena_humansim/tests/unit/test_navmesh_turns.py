@@ -90,6 +90,23 @@ def test_two_that_met_inside_the_one_that_came_less_far_walks_back(agent_factory
     assert command.hold is not None and command.hold[0] > 5.0
 
 
+def test_a_walker_between_two_narrow_stretches_with_no_room_to_wait_goes_on(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A passage 1 m wide with a bay of 1.4 m in its middle (an aisle along a row of chairs): the one inside comes out of
+    it, whatever bay it stands in, and the one at the other end waits all the while."""
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    outline = [(-15.0, -5.0), (-5.0, -5.0), (-5.0, -0.5), (-0.7, -0.5), (-0.7, -1.6), (0.7, -1.6), (0.7, -0.5), (5.0, -0.5), (5.0, -5.0), (15.0, -5.0), (15.0, 5.0), (5.0, 5.0), (5.0, 0.5), (-5.0, 0.5), (-5.0, 5.0), (-15.0, 5.0)]
+    planner.set_walls(list(zip(outline, outline[1:] + outline[:1], strict=True)))
+    planner.set_timing(0.05, 8.0)
+    inside = _walker(agent_factory, 1, 3.0, radius=0.325)
+    inside.state.pose.theta = np.pi
+    waiting = _walker(agent_factory, 2, -8.0)
+    for x in np.arange(3.0, -4.0, -0.05):
+        inside.state.pose.x = float(x)
+        planner.compute([inside, waiting], _go({1: WEST, 2: EAST}))
+        assert _hold(planner, 1) is None, x
+        assert _hold(planner, 2) is not None, x
+
+
 @pytest.mark.parametrize(("width", "radius", "waits"), [(1.3, 0.25, False), (1.0, 0.25, True), (1.15, 0.325, True), (1.3, 0.325, False)])
 def test_a_passage_wide_enough_for_both_bodies_is_taken_without_waiting(width: float, radius: float, waits: bool, agent_factory: Callable[..., BaseAgent]) -> None:
     """Two adults (0.5 m) pass in 1.3 m, not in 1.0 m; an adult and a wheelchair user (0.65 m) not in 1.15 m."""

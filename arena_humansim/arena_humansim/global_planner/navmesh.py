@@ -1489,8 +1489,17 @@ class NavMeshPlanner(GlobalPlanner):
             width = np.minimum(width, self._jamb_width(spots, normal, ends, limit))
         tight = width < limit
         edges = np.flatnonzero(np.diff(np.concatenate([[False], tight, [False]]).astype(np.int8)))
-        narrows = []
+        # two with no room between them to wait for the second are one: its hold line lies in the first, where the walker
+        # is no longer held, so it would step back and forth between the two for good
+        room = TURN_HOLD + max((limit - WIDEST_BODY - PASS_GAP) / 2.0, MIN_BODY_RADIUS)
+        spans: list[tuple[int, int]] = []
         for a, b in zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True):
+            if spans and float(s[a] - s[spans[-1][1] - 1]) < room:
+                spans[-1] = (spans[-1][0], b)
+            else:
+                spans.append((a, b))
+        narrows = []
+        for a, b in spans:
             start = float(s[a]) if a else -self._narrow_behind(points, limit)
             narrows.append((Narrow(start, float(s[b - 1]), start - TURN_HOLD, spots[a:b], tangents[a:b]), float(width[a:b].min())))
         return TurnWay(waypoints, points, at, narrows)
