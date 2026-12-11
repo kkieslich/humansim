@@ -449,7 +449,29 @@ def _keeps(px: float, py: float, r: float, need: float, A: np.ndarray, B: np.nda
 
 
 @njit(cache=True, nogil=True)
-def _narrow_ends(ch: np.ndarray, a_left: np.ndarray, nodes: np.ndarray, s_cnt: np.ndarray, s_ptr: np.ndarray, wrong_l: np.ndarray, wrong_r: np.ndarray, xy: np.ndarray, r: float, A: np.ndarray, B: np.ndarray, lox: float, loy: float, h: float, mx: int, my: int, nx: int, keys: np.ndarray, start: np.ndarray, end: np.ndarray, items: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _narrow_ends(
+    ch: np.ndarray,
+    a_left: np.ndarray,
+    nodes: np.ndarray,
+    s_cnt: np.ndarray,
+    s_ptr: np.ndarray,
+    wrong_l: np.ndarray,
+    wrong_r: np.ndarray,
+    xy: np.ndarray,
+    r: float,
+    A: np.ndarray,
+    B: np.ndarray,
+    lox: float,
+    loy: float,
+    h: float,
+    mx: int,
+    my: int,
+    nx: int,
+    keys: np.ndarray,
+    start: np.ndarray,
+    end: np.ndarray,
+    items: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The passage ends `Router._narrow` moves, for the passages over mesh edges `ch` (`a_left`: the edge's first vertex
     on the walker's left) that its route crosses at crossing points `nodes`: per end its event (2 * passage, + 1 for the
     right end), the crossing point it moves to or past, and where to. The walls (A, B) come with their index's cells."""
