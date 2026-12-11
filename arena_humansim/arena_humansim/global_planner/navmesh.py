@@ -128,14 +128,15 @@ class _Fit(TypedDict):
 @attrs.frozen
 class Narrow:
     """A stretch of a route narrower than its walker's two-way width: its start and end along the route [m], where the
-    walker holds before it (`line`, along the route), and points every `STEP` along it with the route's direction at
-    each."""
+    walker holds before it (`line`, along the route), points every `STEP` along it with the route's direction at each, and
+    whether a walker in it can step back to that line (`_steps_back`)."""
 
     start: float
     end: float
     line: float
     points: np.ndarray
     tangents: np.ndarray
+    retreat: bool = True
 
 
 @attrs.define
@@ -1491,7 +1492,8 @@ class NavMeshPlanner(GlobalPlanner):
         edges = np.flatnonzero(np.diff(np.concatenate([[False], tight, [False]]).astype(np.int8)))
         # two with no room between them to wait for the second are one: its hold line lies in the first, where the walker
         # is no longer held, so it would step back and forth between the two for good
-        room = TURN_HOLD + max((limit - WIDEST_BODY - PASS_GAP) / 2.0, MIN_BODY_RADIUS)
+        body = max((limit - WIDEST_BODY - PASS_GAP) / 2.0, MIN_BODY_RADIUS)
+        room = TURN_HOLD + body
         spans: list[tuple[int, int]] = []
         for a, b in zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True):
             if spans and float(s[a] - s[spans[-1][1] - 1]) < room:
@@ -1501,8 +1503,20 @@ class NavMeshPlanner(GlobalPlanner):
         narrows = []
         for a, b in spans:
             start = float(s[a]) if a else -self._narrow_behind(points, limit)
-            narrows.append((Narrow(start, float(s[b - 1]), start - TURN_HOLD, spots[a:b], tangents[a:b]), float(width[a:b].min())))
+            line = start - TURN_HOLD
+            narrows.append((Narrow(start, float(s[b - 1]), line, spots[a:b], tangents[a:b], self._steps_back(points, line, body)), float(width[a:b].min())))
         return TurnWay(waypoints, points, at, narrows)
+
+    def _steps_back(self, points: np.ndarray, line: float, body: float) -> bool:
+        """Whether a walker of radius `body` can step back to the hold line `line` metres along the route `points`. One
+        behind the route's start is where no route leads: it may lie beyond a wall, or in one."""
+        if line >= 0.0:
+            return True
+        assert self._router is not None
+        leg = points[1] - points[0]
+        u = leg / max(float(np.hypot(leg[0], leg[1])), 1e-9)
+        spot = points[0] + line * u
+        return bool(self._cast(points[:1], -u[None], -line)[0] >= -line and self._router.clearance(spot[None])[0] >= body)
 
     def _free_ends(self) -> np.ndarray:
         """The wall ends no other wall meets, at least `2 * MIN_BODY_RADIUS` from any other wall (the jambs of doors and
@@ -1586,8 +1600,9 @@ class NavMeshPlanner(GlobalPlanner):
         of the other end, or one while someone coming the other way is inside, holds `TURN_HOLD` before it, in line
         beside the mouth with the others of its end in the order they came. A walker's place in that order (its claim)
         dates from when it first came within `LINE_UP` and lasts while its route leads through the stretch, also where the
-        crowd pushed it back. Two that met inside: the one that came less far rolls back behind its hold line. A walker
-        that stood `TURN_STUCK_S` without being held keeps no one waiting.
+        crowd pushed it back. Two that met inside: the one that came less far rolls back behind its hold line, or the
+        other where that one has its back to a wall (`Narrow.retreat`). A walker that stood `TURN_STUCK_S` without being
+        held keeps no one waiting.
         Without this rule two streams that meet in a passage narrower than two bodies press against each other, and the
         walkers behind keep pressing in from both ends, so neither front can give way."""
         navigating = {aid for aid, cmd in high_level_commands.items() if isinstance(cmd, HighLevelCommand) and cmd.type == CommandType.NAVIGATE}
@@ -1701,6 +1716,10 @@ class NavMeshPlanner(GlobalPlanner):
                     so = seen[other]
                     if so[4] != "inside" or other in stuck:
                         continue
+                    if not narrow.retreat or not so[2].retreat:
+                        if narrow.retreat:
+                            back.add(aid)
+                        continue
                     if prev_serving != 0 and way_of[aid] != way_of[other]:
                         if way_of[aid] != prev_serving and s < narrow.start + 0.75 * span:
                             back.add(aid)
@@ -1721,7 +1740,7 @@ class NavMeshPlanner(GlobalPlanner):
                     if a in mouth_jammed and way_of[a] == passage.serving:
                         pose = present[a].state.pose
                         self._turn_moved[a] = (pose.x, pose.y, tick)
-                        if seen[a][4] == "inside":
+                        if seen[a][4] == "inside" and seen[a][2].retreat:
                             back.add(a)
                 passage.serving = -passage.serving
                 passage.since = tick
@@ -1738,7 +1757,7 @@ class NavMeshPlanner(GlobalPlanner):
         for aid in busy:
             s, _, narrow, _, phase = seen[aid]
             thresh = min(narrow.start + 0.35, narrow.end) if narrow.end > narrow.start else narrow.start + 0.25
-            if phase == "inside" and s < thresh and serving[aid] not in (0, way_of[aid]) and (any(o not in stuck for o in against[aid]) or active_turn.get(aid, False)):
+            if phase == "inside" and narrow.retreat and s < thresh and serving[aid] not in (0, way_of[aid]) and (any(o not in stuck for o in against[aid]) or active_turn.get(aid, False)):
                 back.add(aid)
         held: set[int] = set()
         for aid in busy:

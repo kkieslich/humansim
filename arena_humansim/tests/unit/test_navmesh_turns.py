@@ -279,3 +279,25 @@ def test_a_passage_no_call_saw_for_a_second_is_forgotten_with_its_end() -> None:
     later = planner._turn_passage([1], seen, int(0.5 / 0.05) + int(1.5 / 0.05))
     assert later is not first
     assert later.serving == 0
+
+
+@pytest.mark.parametrize("at", [(10.4, 21.03), (10.5, 20.9), (10.6, 20.7)])
+def test_a_walker_with_its_back_to_a_dead_end_is_not_sent_back_into_it(at: tuple[float, float], agent_factory: Callable[..., BaseAgent]) -> None:
+    """A machine on the wall, one beside it round the corner and a fountain between them: who drinks stands at the mouth
+    of the corner, with a wall behind. The next one who comes to drink waits; the one who leaves has nowhere to step
+    back to."""
+
+    def box(x0: float, y0: float, x1: float, y1: float) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        return list(zip(ring, ring[1:] + ring[:1], strict=True))
+
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls([*box(4.2, 19.5, 11.35, 25.5), *box(9.13, 19.6, 10.35, 20.44), *box(10.43, 21.47, 11.27, 22.69), *box(10.93, 20.36, 11.27, 20.78)])
+    planner.set_timing(0.05, 8.0)
+    coming = _walker(agent_factory, 2, 9.18, 21.01)
+    planner.compute([coming], _go({2: (10.26, 20.71)}))
+    leaving = _walker(agent_factory, 1, *at)
+    planner.compute([coming, leaving], _go({1: (6.0, 23.0), 2: (10.26, 20.71)}))
+    command = planner.passage_commands().get(1)
+    assert command is None or not command.back, f"sent back towards {command.hold}"
+    assert _hold(planner, 2) is not None
