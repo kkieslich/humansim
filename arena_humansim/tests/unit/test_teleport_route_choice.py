@@ -12,6 +12,7 @@ import pytest
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.teleport_zones import CHOICE_INTERVAL, CHOICE_STAGGER, STAIR_SPEED, SWITCH_M, TeleportZones, Zone
 from arena_humansim.global_planner.navmesh import NavMeshPlanner
+from arena_humansim.utils.router import Router
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D, Segments
 
 # two rooms joined by a 3 m wide corridor over the top (about 51 m from A's middle to B's) and by a stair whose halves are
@@ -426,3 +427,23 @@ def test_lane_routes_of_many_starts_at_once_are_those_one_by_one(side: str) -> N
     assert plain._router is not None
     free = plain._router.plan_many(starts, goal)
     assert any(a is not None and b is not None and (len(a[0]) != len(b[0]) or not np.allclose(a[0], b[0])) for a, b in zip(many, free, strict=True))
+
+
+def test_priced_legs_are_not_repaired_to_their_lanes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The legs a choice only prices (`paths`) are not funnelled again to keep their lanes (`Router._lane_repair`): a
+    crowd by the stairs prices dozens for each route it walks. Walked routes are, also the unverified ones a walker
+    falls back to where none keeps its clearance (`_plan_group_steps`)."""
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, lane_side="left", lane_weight=1.0)
+    planner.set_walls(WALLS)
+    router = planner._router
+    assert router is not None
+    repairs: list[int] = []
+    repair = Router._lane_repair
+    monkeypatch.setattr(Router, "_lane_repair", lambda self, *args: (repairs.append(1), repair(self, *args))[1])
+    start, goal = np.array([[IN_A.x, IN_A.y]]), np.array([IN_B.x, IN_B.y])
+    assert planner.paths([(IN_A, IN_B)])[0] is not None
+    assert not repairs
+    assert router.plan_many(start, goal)[0] is not None
+    assert len(repairs) == 1
+    assert router.plan_many(start, goal, verify=False)[0] is not None
+    assert len(repairs) == 2
