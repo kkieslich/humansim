@@ -418,6 +418,66 @@ def _weigh_serial(base: np.ndarray, src: np.ndarray, dst: np.ndarray, s_edge: np
         out[j] = base[i] * 0.5 * (slow[s_edge[src[i]]] + slow[s_edge[dst[i]]])
 
 
+@njit(cache=True, nogil=True)
+def _keeps(px: float, py: float, r: float, need: float, A: np.ndarray, B: np.ndarray, lox: float, loy: float, h: float, mx: int, my: int, nx: int, keys: np.ndarray, start: np.ndarray, end: np.ndarray, items: np.ndarray) -> bool:
+    """Whether (px, py) keeps `need` (at most `r`) from every wall A->B: `SegIndex.point_clearance(p, r) >= need`, over
+    the same cells of the index and with the same arithmetic (`mesh._pt_seg`)."""
+    c0x = min(max(int(math.floor((px - r - lox) / h)), 0), mx)
+    c0y = min(max(int(math.floor((py - r - loy) / h)), 0), my)
+    c1x = min(max(int(math.floor((px + r - lox) / h)), 0), mx)
+    c1y = min(max(int(math.floor((py + r - loy) / h)), 0), my)
+    for cy in range(c0y, c1y + 1):
+        for cx in range(c0x, c1x + 1):
+            key = cy * nx + cx
+            i = np.searchsorted(keys, key)
+            if i >= len(keys) or keys[i] != key:
+                continue
+            for q in range(start[i], end[i]):
+                j = items[q]
+                ax, ay = A[j, 0], A[j, 1]
+                dx, dy = B[j, 0] - ax, B[j, 1] - ay
+                t = min(max(((px - ax) * dx + (py - ay) * dy) / max(dx * dx + dy * dy, 1e-300), 0.0), 1.0)
+                if math.hypot(px - (ax + t * dx), py - (ay + t * dy)) < need:
+                    return False
+    return True
+
+
+@njit(cache=True, nogil=True)
+def _narrow_ends(ch: np.ndarray, a_left: np.ndarray, nodes: np.ndarray, s_cnt: np.ndarray, s_ptr: np.ndarray, wrong_l: np.ndarray, wrong_r: np.ndarray, xy: np.ndarray, r: float, A: np.ndarray, B: np.ndarray, lox: float, loy: float, h: float, mx: int, my: int, nx: int, keys: np.ndarray, start: np.ndarray, end: np.ndarray, items: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The passage ends `Router._narrow` moves, for the passages over mesh edges `ch` (`a_left`: the edge's first vertex
+    on the walker's left) that its route crosses at crossing points `nodes`: per end its event (2 * passage, + 1 for the
+    right end), the crossing point it moves to or past, and where to. The walls (A, B) come with their index's cells."""
+    k = len(ch)
+    out_e, out_n = np.empty(2 * k, np.int64), np.empty(2 * k, np.int64)
+    out_x, out_y = np.empty(2 * k), np.empty(2 * k)
+    m, need = 0, r - 1e-9
+    for j in range(k):
+        cnt, ptr = s_cnt[ch[j]], s_ptr[ch[j]]
+        left = a_left[j]
+        wrong = wrong_l if left else wrong_r
+        # crossing points run along the edge from its first vertex: from the passage's left end to its right by `step`
+        first, step = (ptr, 1) if left else (ptr + cnt - 1, -1)
+        thr = wrong[nodes[j]] + 1e-9
+        lo, hi = cnt, -1
+        for loc in range(cnt):
+            if wrong[first + step * loc] <= thr:
+                lo = min(lo, loc)
+                hi = loc
+        for right in range(2):
+            at, out = (hi, hi + 1) if right else (lo, lo - 1)
+            if out < 0 or out >= cnt or at < 0 or at >= cnt:
+                continue
+            a, b = first + step * at, first + step * out
+            wa, wb = wrong[a], wrong[b]
+            f = min(max((thr - wa) / (wb - wa), 0.0), 1.0) if wb > wa else 0.0
+            x, y = xy[a, 0] + f * (xy[b, 0] - xy[a, 0]), xy[a, 1] + f * (xy[b, 1] - xy[a, 1])
+            # a moved end keeps the radius from every wall (not only from its passage's ends), else the passage stays whole
+            if _keeps(x, y, r, need, A, B, lox, loy, h, mx, my, nx, keys, start, end, items):
+                out_e[m], out_n[m], out_x[m], out_y[m] = 2 * j + right, a, x, y
+                m += 1
+    return out_e[:m], out_n[:m], out_x[:m], out_y[:m]
+
+
 _POOLS: dict[str, ThreadPoolExecutor] = {}
 
 
@@ -494,6 +554,8 @@ def _warm() -> None:
     _weigh(data, one, one, pe, np.ones(2), np.zeros(0, np.int64), np.empty(1))
     _tree_csr(indptr, indices, data, one, np.zeros(1))
     _weigh_serial(data, one, one, pe, np.ones(2), one, np.empty(1))
+    # one passage over two crossing points, the second on the wrong side and moved to, with one wall near it
+    _narrow_ends(one, np.ones(1, np.bool_), one, one + 2, one, np.array([0.0, 1.0]), np.zeros(2), np.ones((2, 2)), 0.5, np.zeros((1, 2)), np.ones((1, 2)), 0.0, 0.0, 1.0, 0, 0, 1, one, one, one + 1, one)
 
 
 class Router:
@@ -856,44 +918,17 @@ class Router:
     def _narrow(self, ev: dict, nodes: np.ndarray) -> None:
         """Narrow each passage of a channel to the crossing points no further on the wrong side of the lane than the one
         its route crosses at (`_wrong_l`/`_wrong_r` for the walker crossing with the edge's first vertex on its left/right),
-        a passage end moved into the passage becoming a point corner (`virt`, no clearance disc: it is not a wall)."""
+        a passage end moved into the passage becoming a point corner (`virt`, no clearance disc: it is not a wall),
+        where that keeps the radius from every wall. The moved ends come from `_narrow_ends`."""
         mesh = self.mesh
         ch = ev["ch"]
-        k = len(ch)
-        cnt, ptr = self._s_cnt[ch], self._s_ptr[ch]
-        a_left = ev["L"] == mesh.ea[ch]
-        rep = np.repeat(np.arange(k), cnt)
-        loc = _expand(np.zeros(k, np.int64), cnt)  # position from the passage's left end
-        node = ptr[rep] + np.where(a_left[rep], loc, cnt[rep] - 1 - loc)
-        wrong = np.where(a_left[rep], self._wrong_l[node], self._wrong_r[node])
-        thr = np.where(a_left, self._wrong_l[nodes], self._wrong_r[nodes]) + 1e-9
-        allowed = wrong <= thr[rep]
-        lo = np.full(k, np.iinfo(np.int64).max)
-        hi = np.full(k, -1)
-        np.minimum.at(lo, rep[allowed], loc[allowed])
-        np.maximum.at(hi, rep[allowed], loc[allowed])
-        start = np.zeros(k, np.int64)
-        np.cumsum(cnt[:-1], out=start[1:])
-        cand: list[tuple[int, int, np.ndarray]] = []
-        for j in np.flatnonzero((lo > 0) | (hi < cnt - 1)).tolist():
-            for end, edge_side in ((int(lo[j]), 0), (int(hi[j]), 1)):
-                out = end - 1 if edge_side == 0 else end + 1
-                if out < 0 or out >= cnt[j]:
-                    continue
-                fa, fo = start[j] + end, start[j] + out
-                wa, wo = float(wrong[fa]), float(wrong[fo])
-                f = (float(thr[j]) - wa) / (wo - wa) if wo > wa else 0.0
-                cand.append((2 * j + edge_side, int(node[fa]), self._xy[node[fa]] + min(max(f, 0.0), 1.0) * (self._xy[node[fo]] - self._xy[node[fa]])))
-        if not cand:
-            return
-        # a moved end keeps the radius from every wall (not only from its passage's ends), else the passage stays whole
-        clear = self._index.point_clearance(np.array([c[2] for c in cand]), self.r) >= self.r - 1e-9
+        index = self._index
+        e, nd, x, y = _narrow_ends(ch, ev["L"] == mesh.ea[ch], nodes, self._s_cnt, self._s_ptr, self._wrong_l, self._wrong_r, self._xy, self.r, index.A, index.B, float(index.lo[0]), float(index.lo[1]), float(index.h), int(index.nmax[0]), int(index.nmax[1]), index.NX, index.keys, index.start, index.end, index.items)
         xs, ys, ids, virt = ev["xs"], ev["ys"], ev["ids"], ev["virt"]
-        for (e, nd, p), ok in zip(cand, clear.tolist(), strict=True):
-            if ok:
-                xs[e], ys[e] = float(p[0]), float(p[1])
-                ids[e] = -2 - nd
-                virt[e] = True
+        for i, n, px, py in zip(e.tolist(), nd.tolist(), x.tolist(), y.tolist(), strict=True):
+            xs[i], ys[i] = px, py
+            ids[i] = -2 - n
+            virt[i] = True
 
     def _locate(self, ev: dict, q: np.ndarray) -> int:
         """Index of the channel triangle holding q, else the one after the nearest portal."""
