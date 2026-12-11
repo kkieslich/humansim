@@ -285,6 +285,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
                     points = np.vstack([points[:-1], (end.x, end.y)])
                 idx = self.advance_along_path(agent_pos, waypoints, idx, self._arrive(agent_id))
                 self._path_cache[agent_id] = ((round(target.x, 3), round(target.y, 3)), waypoints, points, idx)
+                self._note_routed(agent_id, target)
                 goals[agent_id] = next_waypoint(waypoints, idx)
                 continue
 
@@ -319,6 +320,8 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
                     self._path_cache.pop(agent_id, None)
                     continue
 
+                if agent_id not in reach:
+                    self._note_routed(agent_id, target)
                 goal_key = (round(target.x, 3), round(target.y, 3))
                 cached = self._path_cache.get(agent_id)
                 if cached is not None and waypoints is cached[1]:
@@ -518,6 +521,9 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
 
     def get_cached_goals(self) -> dict[int, Pose2D]:
         return dict(self._cached_results)
+
+    def _note_routed(self, agent_id: int, target: Pose2D) -> None:
+        """Called with each walker that has a route to its target, not one to the nearest point it can reach."""
 
     def _note_unroutable(self, agent_id: int, pos: Pose2D, target: Pose2D, reachable: Pose2D | None) -> None:
         """Keep a leg with no route for `unroutable`, at debug level in the log. Where the walker can get no nearer to its
