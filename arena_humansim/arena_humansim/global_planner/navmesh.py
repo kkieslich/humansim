@@ -408,6 +408,7 @@ class NavMeshPlanner(GlobalPlanner):
         self._router: Router | None = None
         self._routers: dict[tuple[float, bool], Router] = {}
         self._body_routers: dict[float, Router] = {}
+        #: per agent the last target it had a route to (`_escape`)
         self._routed: dict[int, tuple[float, float]] = {}
         #: per agent the gate of its route's next corner (`_gate_of`), with the route and the place in it it was found for
         self._gates: dict[int, tuple[list[Pose2D], int, Gate | None]] = {}
@@ -756,9 +757,10 @@ class NavMeshPlanner(GlobalPlanner):
         return self._routers[key]
 
     def body_clearance(self, agent_radius: float) -> float | None:
-        """The clearance of an agent's last resort route: its body radius (at least `MIN_BODY_RADIUS`) rounded up to
-        `CLEARANCE_STEP`; None where that is no narrower than the inflation radius, which the agent tries before."""
-        r = round(math.ceil(max(agent_radius, MIN_BODY_RADIUS) / CLEARANCE_STEP - 1e-9) * CLEARANCE_STEP, 6)
+        """The clearance of an agent's last resort route: its body radius (at least `MIN_BODY_RADIUS`) rounded down to
+        `CLEARANCE_STEP`, so it leads out of any gap the body got into; None where that is no narrower than the inflation
+        radius, which the agent tries before."""
+        r = round(math.floor(max(agent_radius, MIN_BODY_RADIUS) / CLEARANCE_STEP + 1e-9) * CLEARANCE_STEP, 6)
         return r if r < self._inflation_radius - 1e-9 else None
 
     def _body_router(self, clearance: float, closed: frozenset[str] = frozenset()) -> Router:
@@ -2230,6 +2232,9 @@ class NavMeshPlanner(GlobalPlanner):
     def _has_map(self) -> bool:
         return self._router is not None
 
+    def _note_routed(self, agent_id: int, target: Pose2D) -> None:
+        self._routed[agent_id] = (target.x, target.y)
+
     def snap_terminal(self, pose: Pose2D) -> Pose2D:
         if self._router is None:
             return pose
@@ -2359,9 +2364,6 @@ class NavMeshPlanner(GlobalPlanner):
             self._lost.update(entry[0] for entry in missing)
             if missing:
                 found.update((yield from self._plan_group_steps(base, missing, base)))
-        for agent_id, _, target in group:
-            if found.get(agent_id) is not None:
-                self._routed[agent_id] = (round(target.x, 3), round(target.y, 3))
         # the escapes of the agents left without a route search side by side
         lost = [entry for entry in group if found.get(entry[0]) is None]
         if lost:
@@ -2431,31 +2433,33 @@ class NavMeshPlanner(GlobalPlanner):
         inflation radius (a niche in a wall, between a pillar and a wall), where no route at its `clearance` or the
         inflation radius starts: along the route its body fits (`body_clearance`) to the first point within `ESCAPE_M`
         that keeps the inflation radius and reaches the target from there, then on by its own route. Without it, the
-        agent walks straight at its target into the wall, or stands in the niche, for good. Only for an agent that had a
-        route to this target before, so a target behind a door narrower than the inflation radius stays out of reach.
-        None where there is no such way. A planning step (`Steps`)."""
+        agent walks straight at its target into the wall, or stands in the niche, for good. Only back onto the floor the
+        agent walked on: the target is reached from the last one it had a route to, so one behind a door narrower than the
+        inflation radius stays out of reach. None where there is no such way. A planning step (`Steps`)."""
         assert self._router is not None
         body = self.body_clearance(self._radius_of(agent_id))
-        if body is None or self._routed.get(agent_id) != (round(target.x, 3), round(target.y, 3)):
+        last = self._routed.get(agent_id)
+        if body is None or last is None:
             return None
         closed = self._class_of.get(agent_id, frozenset())
         lanes = self._keeps_lanes(agent_id)
         base = self._base(closed, lanes)
         snapped = self.snap_terminal(target)
         goal = np.array([snapped.x, snapped.y], dtype=np.float64)
-        reach = base.components(goal[None])[0]
+        reach, walked = base.components(np.array([goal, last]))
+        if not reach & walked:
+            return None
         router = self._body_router(body, closed)
         start = router.snap(np.array([agent_pos.x, agent_pos.y], dtype=np.float64))
         end = router.snap(goal)
-        route = None if start is None or end is None or not reach else (yield from router.plan_batch_steps([(start, end, False, None)]))[0]
+        route = None if start is None or end is None else (yield from router.plan_batch_steps([(start, end, False, None)]))[0]
         if route is None:
             return None
         line = route[0]
         along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(line, axis=0).T))])
-        at = np.arange(ESCAPE_STEP, min(ESCAPE_M, along[-1]) + 1e-9, ESCAPE_STEP)
+        far = min(ESCAPE_M, float(along[-1]))
+        at = np.append(np.arange(ESCAPE_STEP, far, ESCAPE_STEP), far)
         pts = np.column_stack([np.interp(at, along, line[:, 0]), np.interp(at, along, line[:, 1])])
-        if not len(pts):
-            return None
         keeps = base.clearance(pts) >= base.r - VERIFY_EPS
         back = next((i for i, comp in enumerate(base.components(pts)) if keeps[i] and comp & reach), None)
         if back is None:
