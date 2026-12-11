@@ -327,7 +327,7 @@ class Gate:
     """A corner a route goes round, as the gate its walkers go through: from the corner outwards. `points` are the
     route's points round it, the last one of index `last` in it, and `out` the unit outwards at each; `into` and `half`
     are the route's unit directions into the corner and halfway round it, `side` is 1 where it turns left, -1 right.
-    `on` is the leg out of the corner, a straight leg's length (`DIRECT_RANGE`) at most."""
+    `before` and `on` are the route's points before and after the corner, `far` is the length of the leg out of it."""
 
     points: np.ndarray
     out: np.ndarray
@@ -335,7 +335,9 @@ class Gate:
     into: np.ndarray
     half: np.ndarray
     side: float
+    before: np.ndarray
     on: np.ndarray
+    far: float
 
 
 def _bend(route: np.ndarray, k: int) -> float:
@@ -368,7 +370,7 @@ def _gate(route: np.ndarray, k: int) -> Gate | None:
     ways /= size[:, None]
     side = math.copysign(1.0, turn)
     out = side * np.column_stack([ways[1:, 1], -ways[1:, 0]])
-    return Gate(route[first : last + 1], out, last, legs[0], ways[0], side, legs[-1] * min(float(length[-1]), DIRECT_RANGE))
+    return Gate(route[first : last + 1], out, last, legs[0], ways[0], side, route[first - 1], route[last + 1], float(length[-1]))
 
 
 def _keys(segs: np.ndarray) -> set[tuple[float, ...]]:
@@ -840,11 +842,16 @@ class NavMeshPlanner(GlobalPlanner):
         return goals
 
     def _gate_of(self, agent_id: int) -> Gate | None:
-        """The gate of the next corner of an agent's route, found once per route and place in it."""
+        """The gate of the next corner of an agent's route, found once per route and place in it. A bend is a corner only
+        where a corridor's wall (`_guide_rays`) stands between the route's points before and after it. Not one along a
+        lane's edge or to the side of a door (`_keep_side`), which the route is laid with, nor one round a pillar."""
         _, waypoints, route, idx = self._path_cache[agent_id]
         known = self._gates.get(agent_id)
         if known is None or known[0] is not waypoints or known[1] != idx:
-            known = self._gates[agent_id] = (waypoints, idx, _gate(route, idx + 1))
+            gate = _gate(route, idx + 1)
+            if gate is not None and self._guide_cast(gate.before[None], (gate.on - gate.before)[None], 1.0)[0] >= 1.0:
+                gate = None
+            known = self._gates[agent_id] = (waypoints, idx, gate)
         return known[2]
 
     def _take_gates(self, positions: dict[int, Pose2D], goals: dict[int, Pose2D]) -> None:
@@ -852,15 +859,17 @@ class NavMeshPlanner(GlobalPlanner):
         corner as its clearance allows; walkers who all steer at them walk in one file where their lane is wide, and one
         the crowd held off the corner turns back to touch it. Instead:
 
-        - A walker in a corridor takes the next corner at its own lateral place: as far out from the route's points as it
-          walks from the line along the corridor through the first of them. Its route goes there instead, so a stream
-          turns in as many files as it came in. One nearer the inner wall than the route's points goes by those.
+        - A walker in a corridor (a full lane, not where it opens into a room or a junction and the two streams mix) takes
+          the next corner at its own lateral place: as far out from the route's points as it walks from the line along
+          the corridor through the first of them. Its route goes there instead, so a stream turns in as many files as it
+          came in. One nearer the inner wall than the route's points goes by those.
         - A walker beyond the gate has passed the corner once it sees the way on: the route's next point after it. One
           before the gate has not: if it turned as soon as it saw the way on, the stream would turn close by the corner.
 
         Both only where the way is in sight as a route may go there (`_sees_legs`: the walls' comfort radius, its own side
-        of the lanes); at its own place round the corner and on from there as far as a straight leg reaches, so not where
-        a wide corridor leads into a door.
+        of the lanes): at the own place round the corner and from there towards the route's next point, as far as a
+        straight leg reaches (`DIRECT_RANGE`). And that goes on along the way out of the corner rather than back across it:
+        not where the next corner is close, or a wide corridor leads into a door.
 
         Not for walkers that find their way along the route itself: those that trail a wall or a tactile strip (the
         wall, met by the cane, is what leads them round the corner; a place further out is out of its reach, and a way
@@ -883,7 +892,6 @@ class NavMeshPlanner(GlobalPlanner):
         here = np.array([(positions[aid].x, positions[aid].y) for aid in ids], dtype=np.float64)
         first, middle, into, half = (np.array(part) for part in zip(*((gate.points[0], gate.points[len(gate.points) // 2], gate.into, gate.half) for gate in gates), strict=True))
         beyond = ((here - middle) * half).sum(axis=1) >= 0.0
-        past = np.flatnonzero(beyond)
         own = np.flatnonzero(~beyond & np.array([aid not in self._filed for aid in ids]))
         # the way along the corridor, and the place out from the line along it through the corner's first point
         _, axis, weight = self._lanes()[0].offsets(here[own])
@@ -891,35 +899,39 @@ class NavMeshPlanner(GlobalPlanner):
         axis = np.where(along < 0.0, -1.0, 1.0)[:, None] * axis
         out = np.array([gates[row].side for row in own])[:, None] * np.column_stack([axis[:, 1], -axis[:, 0]])
         place = ((here[own] - first[own]) * out).sum(axis=1)
-        keep = (weight > 0.0) & (np.abs(along) >= np.cos(LANE_ACROSS)) & (((first[own] - here[own]) * axis).sum(axis=1) > 0.0) & (place > 0.0)
+        keep = (weight >= 1.0) & (np.abs(along) >= np.cos(LANE_ACROSS)) & (((first[own] - here[own]) * axis).sum(axis=1) > 0.0) & (place > 0.0) & (place <= np.array([gates[row].far for row in own]) * math.tan(LANE_ACROSS))
         own, out, place = own[keep], out[keep], place[keep]
         # the ways from here round the corner at one's own place and on, and those from beyond the gate on
-        ways: list[np.ndarray] = []
+        ways: list[tuple[int, np.ndarray]] = []
         for k, row in enumerate(own):
-            gate = gates[row]
-            at = gate.points + place[k] * np.vstack([out[k], gate.out[1:]])
-            ways.append(np.vstack([here[row], at, at[-1] + gate.on]))
-        ways += [np.vstack([here[row], self._path_cache[ids[row]][2][gates[row].last + 1]]) for row in past]
-        if not ways:
-            return
-        rows = [*own.tolist(), *past.tolist()]
-        seen = self._sees_legs([ids[row] for row, way in zip(rows, ways, strict=True) for _ in way[1:]], np.vstack([way[:-1] for way in ways]), np.vstack([way[1:] for way in ways]))
-        clear = np.logical_and.reduceat(seen, np.cumsum([0, *(len(way) - 1 for way in ways[:-1])]))
-        for k in np.flatnonzero(clear).tolist():
-            aid, gate = ids[rows[k]], gates[rows[k]]
+            at = gates[row].points + place[k] * np.vstack([out[k], gates[row].out[1:]])
+            on = gates[row].on - at[-1]
+            ways.append((ids[row], np.vstack([here[row], at, at[-1] + on * min(1.0, DIRECT_RANGE / math.hypot(*on))])))
+        ways += [(ids[row], np.vstack([here[row], gates[row].on])) for row in np.flatnonzero(beyond)]
+        gate_of = dict(zip(ids, gates, strict=True))
+        for aid, way in self._in_sight(ways):
+            at, rest = way[1:-1], gate_of[aid].last + 1
             key, waypoints, route, idx = self._path_cache[aid]
-            if k < len(own):
-                at, turns, planned = ways[k][1:-1], self._turn_ways.get(aid), waypoints
-                waypoints = [*waypoints[: idx + 1], *(Pose2D(x=x, y=y) for x, y in at.tolist()), *waypoints[gate.last + 1 :]]
+            if len(at):
+                turns, planned = self._turn_ways.get(aid), waypoints
+                waypoints = [*waypoints[: idx + 1], *(Pose2D(x=x, y=y) for x, y in at.tolist()), *waypoints[rest:]]
                 if turns is not None and turns.waypoints is planned:
                     # its places have room: the narrow stretches stay those of the route as planned (`_take_turns`)
                     self._turn_ways[aid] = attrs.evolve(turns, waypoints=waypoints)
-                route = np.vstack([route[: idx + 1], at, route[gate.last + 1 :]])
+                route = np.vstack([route[: idx + 1], at, route[rest:]])
                 self._filed[aid] = (waypoints, idx + len(at))
             else:
-                idx = gate.last
+                idx = rest - 1
             self._path_cache[aid] = (key, waypoints, route, idx)
             goals[aid] = waypoints[idx + 1]
+
+    def _in_sight(self, ways: list[tuple[int, np.ndarray]]) -> list[tuple[int, np.ndarray]]:
+        """Those of `ways` (an agent and the points of its way) whose every leg the agent sees the end of (`_sees_legs`)."""
+        if not ways:
+            return []
+        seen = self._sees_legs([aid for aid, way in ways for _ in way[1:]], np.vstack([way[:-1] for _, way in ways]), np.vstack([way[1:] for _, way in ways]))
+        clear = np.logical_and.reduceat(seen, np.cumsum([0, *(len(way) - 1 for _, way in ways[:-1])]))
+        return [way for way, ok in zip(ways, clear.tolist(), strict=True) if ok]
 
     def _takes_straight_legs(self, agent_id: int) -> bool:
         if self._blockers.get(agent_id):

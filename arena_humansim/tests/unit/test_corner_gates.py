@@ -1,4 +1,4 @@
-"""A route's corner is a gate across the walker's lane, not a point (`NavMeshPlanner._follow`): a stream turns in as many
+"""A route's corner is a gate across the walker's lane, not a point (`NavMeshPlanner._take_gates`): a stream turns in as many
 files as it came in, and a walker who already sees the way on does not turn back to the corner.
 
 All walkers going one way round a corner have the same route: its points lie as close to the corner as their clearance
@@ -151,7 +151,8 @@ def test_the_points_round_one_corner_are_one_gate() -> None:
         assert gate.out[1:] == pytest.approx(np.array([(d, -d), (1.0, 0.0)]))
         assert gate.into == pytest.approx((1.0, 0.0))
         assert gate.half == pytest.approx((d, d))
-        assert gate.on == pytest.approx((0.0, 3.0))
+        assert gate.on == pytest.approx(route[4])
+        assert gate.far == pytest.approx(9.0)
     right = _gate(route, 4)
     assert right is not None
     assert (right.last, right.side) == (4, -1.0)
@@ -229,3 +230,39 @@ def test_a_narrow_door_is_taken_at_its_point(agent_factory: Callable[..., BaseAg
         assert math.dist(points[-1], (10.5, 5.0)) < 0.5
         assert points[:, 0].max() < 11.0
         assert _clearance(points, walls).min() >= 0.38 - 0.02
+
+
+@pytest.mark.parametrize("door", [0.0, 1.0])
+@pytest.mark.parametrize("start", [-3.0, -2.0, -1.0, 0.0, 1.0])
+def test_a_wheelchair_user_does_not_turn_back_at_a_door(door: float, start: float, agent_factory: Callable[..., BaseAgent]) -> None:
+    """Before a door its route moves to its lane side (`_keep_side`): a jog, to the left and at once straight on again.
+    Taken as a corner at its own place, over a metre out, it rolled past the jog and came back to it (the twin's corner
+    (116, 40): 7 of 9 wheelchair users)."""
+    walls: Segments = [((0.0, -4.0), (30.0, -4.0)), ((30.0, -4.0), (30.0, 2.0)), ((30.0, 2.0), (0.0, 2.0)), ((0.0, 2.0), (0.0, -4.0)), ((14.0, -4.0), (14.0, door - 0.8)), ((14.0, door + 0.8), (14.0, 2.0))]
+    planner = _planner(walls)
+    trace = _walk(planner, [_walker(agent_factory, 1, (3.0, start), wheelchair=True)], {1: (27.0, door)})[1]
+    assert math.dist(trace[-1], (27.0, door)) < 0.5
+    assert _clearance(trace, walls).min() >= 0.325 + SIDE_GAP - 0.02
+    metre = trace[4:] - trace[:-4]
+    assert (metre[:-4] * metre[4:]).sum(axis=1).min() > 0.0  # no metre goes back on the one before
+
+
+@pytest.mark.parametrize("pillar", [False, True])
+def test_a_bend_round_no_wall_is_no_corner(pillar: bool, agent_factory: Callable[..., BaseAgent]) -> None:
+    """Its route bends along a lane's edge or round a pillar, no corridor's wall between the points before and after the
+    bend: it is laid that way, and the walker off to the side comes over to it. Taken as a corner at its own place, the
+    walker stayed out there up to the bend and only then came across, into the stream at the next corner (the twin's
+    (148, 140))."""
+    walls: Segments = [((0.0, -4.0), (60.0, -4.0)), ((60.0, -4.0), (60.0, 4.0)), ((60.0, 4.0), (0.0, 4.0)), ((0.0, 4.0), (0.0, -4.0))]
+    if pillar:
+        walls += _pillar(30.0, 0.6)
+    planner = _planner(walls)
+    agent, cmds = _walker(agent_factory, 1, (6.0, 3.0)), _to({1: (55.0, 0.6)})
+    planner.compute([agent], cmds)
+    bend = (30.0, 1.5 if pillar else 1.0)
+    route = [(5.0, 0.6 if pillar else 1.0), bend, (50.0, 0.6), (55.0, 0.6)]
+    key, _, _, _ = planner._path_cache[1]
+    planner._path_cache[1] = (key, [Pose2D(x=x, y=y) for x, y in route], np.array(route), 0)
+    goals = {1: Pose2D(x=bend[0], y=bend[1])}
+    planner._take_gates({1: agent.state.pose}, goals)
+    assert (goals[1].x, goals[1].y) == bend
