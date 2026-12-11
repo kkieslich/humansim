@@ -171,7 +171,7 @@ def test_a_congestion_update_weighs_the_arcs_as_a_full_rebuild_does() -> None:
         fresh.set_congestion(slow)
         sl = None if slow is None else np.maximum(np.asarray(slow, dtype=np.float64), 1.0)
         src, dst, base, t_order = fresh._topology
-        cst = base if sl is None else base * 0.5 * (sl[fresh._s_edge[src]] + sl[fresh._s_edge[dst]])
+        cst = base if sl is None else base * 0.5 * (sl[fresh._n_edge[src]] + sl[fresh._n_edge[dst]])
         assert router._weights().tobytes() == cst.tobytes() == fresh._weights().tobytes()
         assert router._weights(transposed=True).tobytes() == cst[t_order].tobytes()
         start, goal = np.array([2.0, 1.0]), np.array([10.0, 5.0])
@@ -185,8 +185,8 @@ def _python_astar(router: Router, g: np.ndarray, snodes: dict[int, float], gnode
     import heapq
     import math
 
-    w_all, ptr, idx, pe = router._weights(), router._indptr, router._indices, router._s_edge.tolist()
-    mx, my = router._xy[:, 0].tolist(), router._xy[:, 1].tolist()
+    w_all, ptr, idx, pe = router._weights(), router._indptr, router._indices, router._n_edge.tolist()
+    mx, my = router._n_xy[:, 0].tolist(), router._n_xy[:, 1].tolist()
     gx, gy = float(g[0]), float(g[1])
     best: dict[int, float] = {}
     parent: dict[int, int | None] = {}
@@ -265,7 +265,7 @@ def test_the_search_pops_as_the_python_heap_did(congested: bool) -> None:
         avoid = {int(e): float(f) for e, f in zip(rng.integers(0, E, 15), rng.uniform(2.0, 6.0, 15), strict=True)}
         assert router._astar(g, snodes, gnodes, None, avoid=avoid) == _python_astar(router, g, snodes, gnodes, None, avoid=avoid)
         if plain and len(plain) > 2:
-            a, b = int(router._s_edge[plain[len(plain) // 2 - 1]]), int(router._s_edge[plain[len(plain) // 2]])
+            a, b = int(router._n_edge[plain[len(plain) // 2 - 1]]), int(router._n_edge[plain[len(plain) // 2]])
             banned = {(a, b), (b, a)}
             assert router._astar(g, snodes, gnodes, banned) == _python_astar(router, g, snodes, gnodes, banned)
 
@@ -281,7 +281,7 @@ def test_the_tree_is_scipys_dijkstra_to_the_bit(congested: bool) -> None:
     E = len(router.mesh.ea)
     if congested:
         router.set_congestion(np.where(rng.random(E) < 0.3, 1.0 + 3.0 * rng.random(E), 1.0))
-    N = len(router._s_edge)
+    N = len(router._n_edge)
     for g in rng.uniform([0.5, 0.5], [11.5, 5.5], (12, 2)):
         ok, _, nodes, cost = router._terminals(g[None], True)
         if not ok[0]:
@@ -339,3 +339,54 @@ def test_a_batch_plans_as_one_plan_after_another() -> None:
         b = r.plan(start, goal, try_line_of_sight=sight, avoid=avoid)
         assert (a is None) == (b is None)
         assert a is None or b is None or (a[0].tobytes() == b[0].tobytes() and a[1].tobytes() == b[1].tobytes())
+
+
+@pytest.mark.parametrize("congested", [False, True])
+def test_no_path_turns_back_on_itself(congested: bool) -> None:
+    """The search's paths and the trees' never cross an edge and turn back into the triangle they came from (`_events`
+    finds a channel), where congestion makes touching a less crowded edge and turning back cheaper than the straight
+    step, and where a taut path runs along a long edge."""
+    router = _router(_pillar_hall())
+    rng = np.random.default_rng(13)
+    E = len(router.mesh.ea)
+    if congested:
+        router.set_congestion(np.where(rng.random(E) < 0.5, 1.0 + 3.0 * rng.random(E), 1.0))
+    done = 0
+    while done < 60:
+        pts = rng.uniform([0.5, 0.5], [11.5, 5.5], (2, 2))
+        ok, t, nodes, cost = router._terminals(pts, np.array([False, True]))
+        snodes = {int(n): float(c) for n, c in zip(nodes[0], cost[0], strict=True) if np.isfinite(c)}
+        gnodes = {int(n): float(c) for n, c in zip(nodes[1], cost[1], strict=True) if np.isfinite(c)}
+        if not ok.all() or not snodes or not gnodes or t[0] == t[1]:
+            continue
+        done += 1
+        path = router._astar(pts[1], snodes, gnodes, None)
+        assert path is not None and router._events(path, int(t[0]), int(t[1]))[0] is not None
+        dist, pred = router._tree(pts[1], nodes[1], cost[1])
+        first = nodes[0][np.argmin(cost[0] + dist[nodes[0]])]
+        assert router._events(router._walk(pred, first), int(t[0]), int(t[1]))[0] is not None
+
+
+def test_a_congested_route_that_turned_back_at_many_places_is_found() -> None:
+    """g1_lbend_a at 286 s (preflight replay): the cheapest path of a walker in the open bend towards the far dock, over
+    crossing points alone, touched an edge and turned back (an edge of a sliver along the corridor, or a less crowded
+    edge) at more places than `_route` searched again, each search banning one edge pair, so it had no route at any
+    radius although its way is free. It has one, at its radius."""
+    from pathlib import Path
+
+    from arena_humansim.utils.directional_lanes import LaneField
+
+    z = np.load(Path(__file__).parent / "golden" / "router_lbend_congested.npz")
+    mesh = Mesh.build(z["segs"], float(z["reach"]))
+    assert len(mesh.ea) == int(z["n_edges"])
+    slow = np.ones(len(mesh.ea))
+    slow[z["slow_idx"]] = z["slow_val"]
+    field = LaneField(z["guide"], float(z["side"]))
+    for r in z["radii"].tolist():
+        router = Router(mesh, r, float(z["comfort"]), field, 0.0)
+        router.set_congestion(slow)
+        route = router.plan(z["start"], z["goal"])
+        assert route is not None
+        assert router._clear_many([route[0]])[0] >= r - VERIFY_EPS
+        many = router.plan_many(z["start"][None], z["goal"])[0]
+        assert many is not None and many[0].tobytes() == route[0].tobytes()
