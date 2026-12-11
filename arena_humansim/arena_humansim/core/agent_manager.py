@@ -2179,6 +2179,7 @@ class AgentManager(TimeNode):
         max_angle = max_ang * dt
         angle_delta = np.clip(ref_delta, -max_angle, max_angle)
         clamped_angle = current_angle + angle_delta
+        damped_speed = np.minimum(damped_speed, self._turn_speed(pool, clamped_angle))
         clamped_vel = np.column_stack(
             [
                 damped_speed * np.cos(clamped_angle),
@@ -2219,6 +2220,19 @@ class AgentManager(TimeNode):
             new_vel[bypass] = original_vel[bypass]
 
         pool.vel[:n] = new_vel
+
+    def _turn_speed(self, pool: AgentPool, heading: np.ndarray) -> np.ndarray:
+        """Per row the most speed at which a walker that moves along `heading` can still turn onto its terminal, inf
+        where any will do. Below `min_turning_radius` a walker turns at `pivot_angular_velocity`, so the arc to a terminal
+        beside it needs its speed down to their product; faster, it would circle the terminal and never arrive."""
+        n = pool.n
+        to = pool.terminal_pos[:n] - pool.pos[:n]
+        aside = np.abs(np.cos(heading) * to[:, 1] - np.sin(heading) * to[:, 0])
+        arc = np.sum(to * to, axis=1) / np.maximum(2.0 * aside, 1e-9)
+        last_leg = np.hypot(*(pool.goal_pos[:n] - pool.terminal_pos[:n]).T) < self._arrival_r_enter
+        outside = np.hypot(to[:, 0], to[:, 1]) >= self._arrival_r_enter
+        tight = pool.has_goal[:n] & pool.has_terminal[:n] & last_leg & outside & (arc < pool.min_turning_radius[:n])
+        return np.where(tight, pool.pivot_angular_velocity[:n] * arc, np.inf)
 
     def _local_plan_fallback(
         self,
