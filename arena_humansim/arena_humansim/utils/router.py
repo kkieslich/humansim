@@ -498,7 +498,7 @@ def _narrow_ends(
             a, b = first + step * at, first + step * out
             wa, wb = wrong[a], wrong[b]
             f = min(max((thr - wa) / (wb - wa), 0.0), 1.0) if wb > wa else 0.0
-            x, y = xy[a, 0] + f * (xy[b, 0] - xy[a, 0]), xy[a, 1] + f * (xy[b, 1] - xy[a, 1])
+            x, y = float(xy[a, 0] + f * (xy[b, 0] - xy[a, 0])), float(xy[a, 1] + f * (xy[b, 1] - xy[a, 1]))
             # a moved end keeps the radius from every wall (not only from its passage's ends), else the passage stays whole
             if _keeps(x, y, r, need, A, B, lox, loy, h, mx, my, nx, keys, start, end, items):
                 out_e[m], out_n[m], out_x[m], out_y[m] = 2 * j + right, a, x, y
