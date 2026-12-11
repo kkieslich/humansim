@@ -8,12 +8,14 @@ from typing import Any
 
 import attrs
 import numpy as np
+import pytest
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import KINEMATICS, SampledLocomotion
 from arena_humansim.core.pool import AgentPool
 from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import SIDE_GAP, NavMeshPlanner
 from arena_humansim.local_planner.sfm import SFMPlanner
+from arena_humansim.utils.directional_lanes import LaneField
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
 
@@ -184,3 +186,76 @@ def test_enclosed_bend_sweeps_outer_but_open_t_junction_skips_wide_swing(
 
     assert all(_x_at_y(en_pts, y) < 0.0 for y in (14.0, 24.0, 34.0))
     assert all(_x_at_y(nw_pts, y) > 0.0 for y in (14.0, 24.0, 34.0))
+
+
+def _outline(pts: list[tuple[float, float]]) -> np.ndarray:
+    return np.array([[*a, *b] for a, b in zip(pts, pts[1:] + pts[:1], strict=True)])
+
+
+def _cross(corner: Callable[[float, float], list[tuple[float, float]]], arm: float = 40.0) -> np.ndarray:
+    """A crossing of four arms 10 m wide round a 10 m box at the origin; `corner(sx, sy)` runs round the box corner at
+    (5 sx, 5 sy) from the x-arm's wall to the y-arm's."""
+    pts: list[tuple[float, float]] = []
+    for k, (sx, sy) in enumerate(((1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0))):
+        if k % 2 == 0:
+            pts += [(5.0 * sx + arm * sx, 5.0 * sy), *corner(sx, sy), (5.0 * sx, 5.0 * sy + arm * sy)]
+        else:
+            pts += [(5.0 * sx, 5.0 * sy + arm * sy), *corner(sx, sy)[::-1], (5.0 * sx + arm * sx, 5.0 * sy)]
+    return _outline(pts)
+
+
+@pytest.mark.parametrize(
+    ("corner", "mouth"),
+    [
+        (lambda sx, sy: [(5.0 * sx, 5.0 * sy)], 5.0),
+        # a 45-degree flare and a rounded corner: the walls end where they begin to turn away
+        (lambda sx, sy: [(7.0 * sx, 5.0 * sy), (5.0 * sx, 7.0 * sy)], 7.0),
+        (lambda sx, sy: [(5.0 * sx + 2.0 * sx * (1.0 - np.sin(t)), 5.0 * sy + 2.0 * sy * (1.0 - np.cos(t))) for t in np.linspace(0.0, np.pi / 2.0, 9)], 7.0),
+    ],
+    ids=["square", "flared", "rounded"],
+)
+def test_lane_holds_in_full_to_the_end_of_the_walls_and_none_inside_the_junction(corner: Callable[[float, float], list[tuple[float, float]]], mouth: float) -> None:
+    # walkers keep their side up to the mouth and cross the other stream inside the junction, not a corridor's width
+    # before the mouth (where the lane used to fade in)
+    field = LaneField(_cross(corner), 1.0)
+    across = np.array([-4.0, -2.5, -1.0, 1.0, 2.5, 4.0])
+    along = np.arange(-mouth - 12.0, -mouth - 0.01, 0.25)
+    pts = np.array([(x, y) for x in along for y in across])
+    # every arm alike: the west arm and the south arm (its points turned a quarter)
+    for p in (pts, pts[:, ::-1]):
+        assert field.offsets(p)[2].min() == pytest.approx(1.0)
+    inside = np.array([(x, y) for x in np.arange(-mouth, 5.01, 0.25) for y in across])
+    inside = inside[np.max(np.abs(inside), axis=1) <= 5.0]  # the box (and the mouth's line)
+    assert field.offsets(inside)[2].max() == 0.0
+
+
+def test_a_niche_shallower_than_wide_keeps_no_lane() -> None:
+    # a dock niche 4 m wide and 3 m deep off a 12 m hall: its side walls run alongside for less than it is wide (round its
+    # back they add no length along them), so across between them it is no corridor, whatever the hall across its mouth
+    # makes of its axis
+    field = LaneField(_outline([(0.0, -6.0), (40.0, -6.0), (40.0, 6.0), (24.0, 6.0), (24.0, 9.0), (20.0, 9.0), (20.0, 6.0), (0.0, 6.0)]), 1.0)
+    pts = np.array([(x, y) for x in (20.5, 21.0, 23.0, 23.5) for y in np.arange(6.25, 7.8, 0.25)])
+    assert field.offsets(pts)[2].max() == 0.0
+
+
+@pytest.mark.parametrize("wheelchair", [False, True], ids=["adult", "wheelchair"])
+def test_a_far_turn_keeps_its_lane_to_the_mouth_and_crosses_inside_the_junction(agent_factory: Callable[..., BaseAgent], wheelchair: bool) -> None:
+    # keep left: east in the north half of the west arm, then south in the east half of the south arm
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    walls = _cross(lambda sx, sy: [(5.0 * sx, 5.0 * sy)])
+    planner.set_walls([((float(a), float(b)), (float(c), float(d))) for a, b, c, d in walls])
+    ag = agent_factory(agent_id=1, x=-40.0, y=-2.0)
+    if wheelchair:
+        ag.params = attrs.evolve(ag.params, agent_radius=0.325, locomotion=SampledLocomotion(active=True, kinematics=KINEMATICS.index("along_heading"), footprint_length=1.1))
+    planner.compute([ag], {1: HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=2.0, y=-40.0), desired_velocity=1.0)})
+    pts = np.array([(p.x, p.y) for p in planner.get_cached_paths()[1]])
+    seg = np.linspace(0.0, 1.0, 50)[:, None]
+    dense = np.vstack([a + seg * (b - a) for a, b in zip(pts[:-1], pts[1:], strict=True)])
+    # in the corridors each half is kept, from 15 m before the mouth up to it ...
+    west = dense[(dense[:, 0] > -20.0) & (dense[:, 0] < -5.0)]
+    south = dense[(dense[:, 1] > -20.0) & (dense[:, 1] < -5.0)]
+    assert len(west) and west[:, 1].min() > 0.0
+    assert len(south) and south[:, 0].min() > 0.0
+    # ... and the crossing lies inside the box, cutting its corner, not through its far half
+    box = dense[np.max(np.abs(dense), axis=1) <= 5.0]
+    assert len(box) and box[:, 0].max() < 5.0 and box[:, 1].max() < 5.0
