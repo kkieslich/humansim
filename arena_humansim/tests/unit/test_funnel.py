@@ -172,3 +172,37 @@ def test_polyline_legs_dip_into_a_wrapped_disc_by_at_most_arc_sag(turn: float) -
     end = (1.0 + 2.0 * math.cos(turn), rho + 2.0 * math.sin(turn))
     poly = polyline([(0.0, 0.0, 0.0, 0.0), (1.0, rho, -1.0, rho), (end[0], end[1], 0.0, 0.0)])
     assert _clearance(poly, (1.0, rho)) >= rho * (1.0 - ARC_SAG) - 1e-12
+
+
+def _segment_clearance(poly: np.ndarray, a: Point, b: Point) -> float:
+    """The least distance between the polyline and the segment a-b (a wall face)."""
+    pts = np.concatenate([np.linspace(p, q, 200) for p, q in zip(poly[:-1], poly[1:], strict=True)])
+    d = np.array(b) - np.array(a)
+    t = np.clip(((pts - np.array(a)) @ d) / (d @ d), 0.0, 1.0)
+    return float(np.hypot(*(np.array(a) + t[:, None] * d - pts).T).min())
+
+
+@pytest.mark.parametrize("off", [-1e-9, 0.0, 1e-9])
+def test_a_lane_point_on_the_rim_of_the_opposite_disc_binds(off: float) -> None:
+    # a box on the left of the way (its face x = 0 between its corners at y = 0 and 1.2), approached at a slant from the
+    # right; a lane moved the right end of the passage at its first corner onto the crossing point next to it, as far from
+    # it as the clearance: the path passes through that point and on along the face. Dropped as if the corner's disc
+    # covered it, the path met the disc further round, turned against its side and cut the face at 0.47 of 0.5.
+    r = 0.5
+    c1, c2 = (0.0, 0.0), (0.0, 1.2)
+    q = ((r + off) * math.cos(-0.09), (r + off) * math.sin(-0.09))
+    events = [c1, q, c1, (3.3, 0.6), c2, (3.3, 1.4)]
+    poly = polyline(
+        funnel(np.array([1.6, -3.0]), np.array([0.5, 4.0]), [-1, 1] * 3, [0, 1, 0, 2, 3, 4], [p[0] for p in events], [p[1] for p in events], [False] * 6, [r, 0.0, r, r, r, r])
+    )
+    assert _segment_clearance(poly, c1, c2) >= r * (1.0 - ARC_SAG) - 1e-9
+    assert _clearance(poly, q) <= 1e-6
+
+
+def test_a_lane_point_on_the_rim_of_its_own_sides_disc_is_dropped() -> None:
+    # on the rim of a disc on its own side the point adds nothing: the path wraps the disc past it anyway
+    r = 0.5
+    q = (r * math.cos(math.pi - 0.3), r * math.sin(math.pi - 0.3))
+    corners: list = [(-2.0, -3.0, 0.0, 0.0), (q[0], q[1], -1.0, 0.0), (0.0, 0.0, -1.0, r), (-1.0, 3.0, 0.0, 0.0)]
+    poly = polyline(corners)
+    assert not any(math.hypot(x - q[0], y - q[1]) < 1e-9 for x, y in poly.tolist())
