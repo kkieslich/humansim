@@ -1,0 +1,53 @@
+name: types
+
+on:
+  push:
+    branches: [jazzy]
+  pull_request:
+
+# The errors Arena's `types` job would report about arena_humansim in the next bump, reported here. Everything that
+# decides them comes from Arena's jazzy: the rules and stubs, the basedpyright version, the mixins' pin and its lock.
+jobs:
+  basedpyright:
+    runs-on: ubuntu-latest
+    container: ros:jazzy
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kkieslich/Arena
+          ref: jazzy
+      - uses: actions/checkout@v4
+        with:
+          path: humansim
+
+      - name: Fetch the mixins at Arena's pin
+        run: |
+          git config --global --add safe.directory '*'
+          git submodule update --init --depth 1 utils/arena_rclpy_mixins
+
+      # only their python code, which takes seconds: compiling them takes minutes and changes no type
+      - name: Generate the messages
+        working-directory: humansim/arena_humansim_msgs
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          rosidl generate -t py -o /opt/msgs/arena_humansim_msgs -I /opt/ros/jazzy/share -- arena_humansim_msgs msg/*.msg srv/*.srv
+
+      # what Arena installs on top of our lock too (matplotlib), else its types are missing here
+      - name: Install the locked dependencies
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+          uv venv --system-site-packages --python /usr/bin/python3 /opt/venv
+          export VIRTUAL_ENV=/opt/venv
+          lock() { uv export --frozen --no-hashes --no-emit-workspace "$@" | grep -vE '^(cuda-|nvidia-|triton)' | uv pip install --no-deps --torch-backend cpu -r -; }
+          lock --only-group arena_humansim
+          lock --project humansim --package arena-humansim --all-extras
+          uv pip install "basedpyright==$(grep -oP 'basedpyright==\K[0-9.]+' .pre-commit-config.yaml)"
+
+      - name: Check the types
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          export PYTHONPATH=/opt/msgs:$PYTHONPATH
+          /opt/venv/bin/basedpyright --pythonpath /opt/venv/bin/python3 humansim/arena_humansim | sed "s|file=$PWD/humansim/|file=|"
