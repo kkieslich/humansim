@@ -3,3 +3,5 @@ repos:
     rev: v0.15.10
     hooks:
       - id: ruff
+      - id: ruff-format
+        args: [--diff]
