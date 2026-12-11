@@ -49,11 +49,14 @@ def _in_way(p: Corner | Link, a: Link, v: Corner) -> bool:
     with discs it does so also where v comes first: a's disc turns the leg to it towards v's side by the sum of the two
     radii (an internal tangent), so a corner of a fan of close vertices on v's side (a pillar's polygon on one side of a
     passage, the far wall's corner on the other) closes the funnel while it lies between p and a. Not where the two discs
-    overlap: no leg runs between them, as none runs between a point and a disc it lies in."""
+    overlap: no leg runs between them, as none runs between a point and a disc it lies in. Two that only touch (to
+    within 1e-6, as `_binding` takes a point on a rim) leave the path the one point between them, which it passes
+    through: a lane's passage end moved onto the crossing point next to the opposite wall vertex, as far from it as the
+    clearance (`Router._narrow`)."""
     u = a[4]
     nx, ny = -u[1], u[0]  # left of the leg
     tx, ty = p[0] + p[2] * p[3] * nx, p[1] + p[2] * p[3] * ny  # where it leaves p's disc
-    if math.hypot(v[0] - a[0], v[1] - a[1]) <= v[3] + a[3]:
+    if math.hypot(v[0] - a[0], v[1] - a[1]) < v[3] + a[3] - 1e-6:
         return False
     along = (v[0] - tx) * u[0] + (v[1] - ty) * u[1]
     return 0.0 <= along <= _reach(p, a) and -v[2] * ((v[0] - tx) * nx + (v[1] - ty) * ny) < v[3]
@@ -132,17 +135,25 @@ def funnel(s: np.ndarray, g: np.ndarray, sides: list[int], ids: list[int], xs: l
     return path
 
 
+def _covers(n: Corner | Link, c: Corner | Link, d: float) -> bool:
+    """Whether the disc of corner `n` makes point corner `c`, `d` from it, redundant: `c` lies inside the disc, or on its
+    rim with the disc on its own side. On the rim with the disc on the other side, `c` closes the gap between the two
+    to nothing: the path passes through `c` (a lane's passage end moved onto the crossing point next to a wall vertex,
+    as far from it as the body's clearance), and without it the path would meet the disc elsewhere and run inside it."""
+    return d < n[3] - 1e-6 or (d <= n[3] + 1e-6 and n[2] == c[2])
+
+
 def _binding(corners: list[Corner | Link]) -> list[Corner | Link]:
     """`corners` without the point corners (rho 0: passage ends a lane moved) that do not bind: one the path would turn
-    back through (more than a right angle), or one on or inside a neighbouring corner's disc (the path wraps that disc
-    anyway; a point on it only adds a leg of no length). A lane's ends on consecutive passages of a fan
+    back through (more than a right angle), or one a neighbouring corner's disc covers (`_covers`: the path wraps that
+    disc anyway; a point on it only adds a leg of no length). A lane's ends on consecutive passages of a fan
     can lie out of order along the way; the taut path through the lane passes them without stepping back."""
     pts = list(corners)
     i = 1
     while i < len(pts) - 1:
         a, c, b = pts[i - 1], pts[i], pts[i + 1]
         ux, uy, vx, vy = c[0] - a[0], c[1] - a[1], b[0] - c[0], b[1] - c[1]
-        inside = math.hypot(ux, uy) <= a[3] + 1e-6 or math.hypot(vx, vy) <= b[3] + 1e-6
+        inside = _covers(a, c, math.hypot(ux, uy)) or _covers(b, c, math.hypot(vx, vy))
         if c[3] == 0.0 and (inside or ux * vx + uy * vy < 0.0):
             del pts[i]
             i = max(i - 1, 1)
