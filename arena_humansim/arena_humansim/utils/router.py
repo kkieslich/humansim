@@ -819,10 +819,10 @@ class Router:
         side = -1 if _cross(p1 - p0, P[vid] - q) > 0 else 1
         return dict(q=q, vid=vid, side=side)
 
-    def _events(self, path: list[int] | np.ndarray, ts: int, tg: int, s: np.ndarray, g: np.ndarray) -> tuple[dict | None, int | None]:
+    def _events(self, path: list[int] | np.ndarray, ts: int, tg: int, s: np.ndarray, g: np.ndarray, repair: bool = True) -> tuple[dict | None, int | None]:
         """The channel of a crossing-point path from `s` to `g` as funnel events, its passages narrowed to the path's
-        lanes (`_narrow`) and its taut path kept in them between the passages (`_lane_repair`). On a channel that turns
-        back on itself returns (None, portal index to ban)."""
+        lanes (`_narrow`) and, with `repair`, its taut path kept in them between the passages (`_lane_repair`). On a
+        channel that turns back on itself returns (None, portal index to ban)."""
         mesh = self.mesh
         nodes = np.asarray(path, dtype=np.int64) >> 1  # the crossing points of the graph's nodes
         ch = self._s_edge[nodes] if len(nodes) else nodes
@@ -865,7 +865,8 @@ class Router:
         )
         if self._lanes is not None:
             self._narrow(ev, nodes)
-            self._lane_repair(s, g, ev, nodes)
+            if repair:
+                self._lane_repair(s, g, ev, nodes)
         return ev, None
 
     def _narrow(self, ev: dict, nodes: np.ndarray) -> None:
@@ -1517,15 +1518,17 @@ class Router:
         B = np.vstack([p[1:] for p in polys])
         return self._seg_clear(A, B, np.repeat(np.arange(len(polys)), cnt), len(polys), self.r)[0]
 
-    def plan_many(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> list[Route | None]:
+    def plan_many(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True, walked: bool = True) -> list[Route | None]:
         """Routes from each start to `goal` (`plan_many_steps`)."""
-        return run_steps(self.plan_many_steps(starts, goal, verify))
+        return run_steps(self.plan_many_steps(starts, goal, verify, walked))
 
-    def plan_many_steps(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True) -> Steps[list[Route | None]]:
+    def plan_many_steps(self, starts: np.ndarray, goal: np.ndarray, verify: bool = True, walked: bool = True) -> Steps[list[Route | None]]:
         """Routes from each start to `goal`. Without `verify` the funnelled routes are not checked against the walls (nor
         repaired where they cut a corner closer than the radius) and a start in sight of the goal is not looked for
-        first: routes only priced, by length, not walked. A planning step (`Steps`): the starts its tree does not serve
-        plan on their own at its end (`plan_batch_steps`)."""
+        first. Without `walked` they are only priced, by their length: their legs between the passages are not checked
+        against the lanes either (`_lane_repair`, which funnels a route again up to `MAX_INSERT` times to move it
+        sideways). A planning step (`Steps`): the starts its tree does not serve plan on their own at its end
+        (`plan_batch_steps`)."""
         starts = np.atleast_2d(np.asarray(starts, dtype=np.float64))
         g = np.asarray(goal, dtype=np.float64)
         n = len(starts)
@@ -1559,7 +1562,7 @@ class Router:
             if ts[i] == gt[0]:
                 again[i] = False
                 continue
-            ev, _ = self._events(self._walk(pred, first[i]), int(ts[i]), int(gt[0]), starts[i], g)
+            ev, _ = self._events(self._walk(pred, first[i]), int(ts[i]), int(gt[0]), starts[i], g, repair=walked)
             if ev is None:
                 again[i] = True
                 continue

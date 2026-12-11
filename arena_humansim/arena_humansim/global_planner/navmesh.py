@@ -2358,11 +2358,11 @@ class NavMeshPlanner(GlobalPlanner):
         direct = np.zeros(len(starts), dtype=bool)
         if beyond.any():
             direct[beyond] = router.line_of_sight(starts[beyond], np.repeat(goal[None], int(beyond.sum()), 0))
-        # priced routes (`paths`) only need their length: their funnels are not checked against the walls
+        # priced routes (`paths`) only need their length: their funnels are not checked against the walls or the lanes
         # a walker that stalled plans with the passages it got stuck in priced up, for it alone (where that finds none,
         # without); one that cannot step aside keeps the route it follows unless the new one pays for its turn
         asks = [(k, i) for k, i in enumerate(np.nonzero(~direct)[0].tolist()) if entries[i][0] in self._stuck] if self._stuck and not self._pricing else []
-        many = router.plan_many_steps(framed[~direct], self._inside(goal), verify=not self._pricing)
+        many = router.plan_many_steps(framed[~direct], self._inside(goal), verify=not self._pricing, walked=not self._pricing)
         ahead = self._fallback_ahead(router, base, entries, snapped) if base is not None and router is not base and self._lost and not self._pricing else None
         if ahead is not None:
             many = self._first(together(many, ahead))
