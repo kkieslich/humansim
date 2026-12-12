@@ -175,7 +175,7 @@ class PassageCommand:
 
 #: A walker with no route to its target that can get no nearer to it than this from where it stands is said to stand [m],
 #: and it is warned about once it still stands within that of the same spot with no route to the same target this long
-#: later [s] (a walker carried over a stair seam has no route for a moment and walks on)
+#: later [s] (one that has no route for a moment walks on before then)
 UNROUTABLE_STAND, UNROUTABLE_STAND_S = 0.5, 2.0
 
 
@@ -539,9 +539,9 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
 
     def _check_standing(self, positions: dict[int, Pose2D], navigate: dict[int, Pose2D]) -> None:
         """Warn, once per walker and target, about a walker with no route to its target that still stands within
-        `UNROUTABLE_STAND` of where that was found, with the same target, `UNROUTABLE_STAND_S` later (a walker carried
-        over a stair seam has no route for a moment and walks on): no walker stands for good without a reason on
-        record. A walker that moved on or has another target is forgotten."""
+        `UNROUTABLE_STAND` of where that was found, with the same target, `UNROUTABLE_STAND_S` later (one that has no
+        route for a moment walks on before then): no walker stands for good without a reason on record. A walker that
+        moved on or has another target is forgotten."""
         for agent_id, (key, tick, x, y) in list(self._unroutable_first.items()):
             pos, target = positions.get(agent_id), navigate.get(agent_id)
             if pos is None or target is None or (round(target.x, 3), round(target.y, 3)) != key or math.hypot(pos.x - x, pos.y - y) >= UNROUTABLE_STAND:
