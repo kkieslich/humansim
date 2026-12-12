@@ -449,6 +449,8 @@ class NavMeshPlanner(GlobalPlanner):
         self._turn_claims: dict[int, tuple[float, float, int]] = {}
         self._turn_moved: dict[int, tuple[float, float, int]] = {}
         self._turn_held: set[int] = set()
+        #: per walker the last narrow stretch of its route it came out of (`_take_turns`)
+        self._turn_out: dict[int, Narrow | None] = {}
         #: the walkers inside a passage sent back behind their hold line for keeping the end that has it waiting (`_take_turns`)
         self._turn_rolled: set[int] = set()
         self._turn_queue_depth: dict[tuple[int, int], int] = {}
@@ -1208,6 +1210,13 @@ class NavMeshPlanner(GlobalPlanner):
         return shaped.points
 
     @staticmethod
+    def _half_length(agent: Any, radius: float) -> float:  # noqa: ANN401 - a BaseAgent
+        """How far the agent's body reaches ahead of and behind its middle: half its footprint (a wheelchair's 1.1 m), its
+        `radius` where that is more (as `LocomotionExtension` lays the body out along its heading, `axial_offset`)."""
+        locomotion = getattr(getattr(agent, "params", None), "locomotion", None)
+        return max(radius, float(getattr(locomotion, "footprint_length", 0.0) or 0.0) / 2.0)
+
+    @staticmethod
     def _cannot_sidestep(agent: Any) -> bool:  # noqa: ANN401 - a BaseAgent
         """Whether the agent moves along its heading only (`along_heading` kinematics): it cannot step aside or back off."""
         locomotion = getattr(getattr(agent, "params", None), "locomotion", None)
@@ -1471,9 +1480,11 @@ class NavMeshPlanner(GlobalPlanner):
             ux, uy = way.direction(max(arc - 1e-6, 0.0))
             self._commands[aid] = PassageCommand(lane=self._commands[aid].lane, hold=(x, y, ux, uy), back=aid in back)
 
-    def _turn_way(self, waypoints: list[Pose2D], limit: float) -> TurnWay:
+    def _turn_way(self, waypoints: list[Pose2D], limit: float, half: float = 0.0) -> TurnWay:
         """`waypoints` measured for stretches narrower than `limit`: at points `TURN_STEP` apart, the narrowest chord
-        through each within `TURN_TILT` of square to the route (a door crossed at a slant is no wider than its width)."""
+        through each within `TURN_TILT` of square to the route (a door crossed at a slant is no wider than its width).
+        `half` is how far its walker's body reaches behind its middle along the route (half its length; its radius where
+        that is more, as it is where `half` is not given)."""
         points = np.array([(w.x, w.y) for w in waypoints], dtype=np.float64).reshape(-1, 2)
         at = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(points, axis=0).T))])
         if len(points) < 2 or at[-1] <= 1e-9:
@@ -1495,9 +1506,10 @@ class NavMeshPlanner(GlobalPlanner):
         tight = width < limit
         edges = np.flatnonzero(np.diff(np.concatenate([[False], tight, [False]]).astype(np.int8)))
         # two with no room between them to wait for the second are one: its hold line lies in the first, where the walker
-        # is no longer held, so it would step back and forth between the two for good
+        # is no longer held, so it would step back and forth between the two for good. A wheelchair at that line still
+        # has its back in the first: it waits there in the way out of the first and into the second
         body = max((limit - WIDEST_BODY - PASS_GAP) / 2.0, MIN_BODY_RADIUS)
-        room = TURN_HOLD + body
+        room = TURN_HOLD + max(body, half)
         spans: list[tuple[int, int]] = []
         for a, b in zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True):
             if spans and float(s[a] - s[spans[-1][1] - 1]) < room:
@@ -1625,6 +1637,7 @@ class NavMeshPlanner(GlobalPlanner):
         present = {a.state.agent_id: a for a in agents}
         for aid in [a for a in self._turn_ways if a not in present]:
             del self._turn_ways[aid]
+        self._turn_out = {aid: narrow for aid, narrow in self._turn_out.items() if aid in present}
         seen: dict[int, tuple[float, float, Narrow, float, str]] = {}
         ahead: dict[int, np.ndarray] = {}
         for aid, agent in present.items():
@@ -1632,20 +1645,29 @@ class NavMeshPlanner(GlobalPlanner):
             entry = self._path_cache.get(aid)
             if aid not in navigating or entry is None or (manner is not None and manner[1] is not None and manner[1].takes_turns):
                 self._turn_ways.pop(aid, None)
+                self._turn_out.pop(aid, None)
                 continue
             radius = max(self._radius_of(aid), MIN_BODY_RADIUS)
+            half = self._half_length(agent, radius)
             way = self._turn_ways.get(aid)
             if way is None or (way.waypoints is not entry[1] and not self._same_tail(way.waypoints, entry[1])):
-                way = self._turn_way(entry[1], 2.0 * radius + WIDEST_BODY + PASS_GAP)
+                way = self._turn_way(entry[1], 2.0 * radius + WIDEST_BODY + PASS_GAP, half)
             self._turn_ways[aid] = way
             if not way.narrows:
                 continue
             pose = agent.state.pose
             s = self._along_way(way, pose.x, pose.y)
-            hit = next((n for n in way.narrows if n[0].end + radius > s), None)
-            if hit is None:
+            # it is out of a stretch once its whole body is (the back of a wheelchair too), and in it again only once it is
+            # `HOLD_SLACK` further back: one held at the hold line of the next stretch, which may lie just beyond the
+            # first, is not taken into the first and out of it by turns as those around it jostle it, released in the
+            # one and held in the other for good
+            out = self._turn_out.get(aid)
+            last = next((i for i, (n, _) in enumerate(way.narrows) if n is out), -1)
+            k = next((i for i, (n, _) in enumerate(way.narrows) if n.end + half - (HOLD_SLACK if i <= last else 0.0) > s), len(way.narrows))
+            self._turn_out[aid] = way.narrows[k - 1][0] if k else None
+            if k == len(way.narrows):
                 continue
-            narrow, width = hit
+            narrow, width = way.narrows[k]
             ahead[aid] = narrow.points[0]
             mouth_key = (round(float(narrow.points[0, 0])), round(float(narrow.points[0, 1])))
             q_depth = self._turn_queue_depth.get(mouth_key, 0)

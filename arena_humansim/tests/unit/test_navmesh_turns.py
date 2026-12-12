@@ -429,3 +429,67 @@ def test_a_wheelchair_whose_way_back_cuts_a_corner_is_not_sent_back(agent_factor
     assert hold is None or not hold.back, f"sent back towards {hold.hold}"
     command = planner.passage_commands().get(2)
     assert command is not None and command.back
+
+
+def _chairs_planner() -> NavMeshPlanner:
+    """An aisle 1.8 m wide between rows of office chairs from x -5 to 5, pinched to 1.0 m at two chairs 1.4 m apart (x
+    -1.0 to -0.7 and 0.7 to 1.0): the desk cross-aisle of office_1. The bay between the two is wider than the pinches."""
+
+    def box(x0: float, y0: float, x1: float, y1: float) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        return list(zip(ring, ring[1:] + ring[:1], strict=True))
+
+    outline = [(-15.0, -5.0), (-5.0, -5.0), (-5.0, -0.9), (5.0, -0.9), (5.0, -5.0), (15.0, -5.0), (15.0, 5.0), (5.0, 5.0), (5.0, 0.9), (-5.0, 0.9), (-5.0, 5.0), (-15.0, 5.0)]
+    chairs = [*box(0.7, 0.5, 1.0, 0.9), *box(0.7, -0.9, 1.0, -0.5), *box(-1.0, 0.5, -0.7, 0.9), *box(-1.0, -0.9, -0.7, -0.5)]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls([*list(zip(outline, outline[1:] + outline[:1], strict=True)), *chairs])
+    planner.set_timing(0.05, 8.0)
+    return planner
+
+
+def test_a_wheelchair_with_its_back_still_in_a_pinch_is_in_the_passage_not_waiting_at_the_next(agent_factory: Callable[..., BaseAgent]) -> None:
+    """The aisle of `_chairs_planner`: the bay between its two pinches is room to wait for one body (`TURN_HOLD` and its
+    radius) but not for a wheelchair 1.1 m long, whose back still stands in the first pinch at the hold line of the
+    second. Two wheelchairs coming at the aisle from both ends: the one coming west came through the east pinch into the
+    bay while the one coming east, which claimed the west pinch first, stands before it. The one in the bay is in the passage (both pinches are one for it),
+    so it goes on and the other waits; else it would wait in the bay, in the other's way out of the west pinch and into
+    the east one, and the two would meet head-on there with neither in the other's passage to give way."""
+
+    planner = _chairs_planner()
+
+    def chair(aid: int, x: float) -> BaseAgent:
+        agent = _walker(agent_factory, aid, x, radius=0.325)
+        agent.params = attrs.evolve(agent.params, locomotion=SampledLocomotion(active=True, kinematics=1, footprint_length=1.1))
+        return agent
+
+    coming_west, coming_east = chair(1, 8.0), chair(2, -2.5)
+    targets = _go({1: WEST, 2: EAST})
+    planner.compute([coming_west, coming_east], targets)
+    assert _hold(planner, 2) is None
+    # through the east pinch (x 0.7 to 1.0) and 0.4 m on: past it by more than its radius, by less than its half length
+    coming_west.state.pose.x = 0.3
+    planner.compute([coming_west, coming_east], targets)
+    assert _hold(planner, 1) is None, f"held at {_hold(planner, 1)} in the bay"
+    hold = _hold(planner, 2)
+    assert hold is not None and hold[0] < -1.0
+
+
+def test_one_held_just_beyond_a_pinch_stays_held_as_the_crowd_jostles_it_back(agent_factory: Callable[..., BaseAgent]) -> None:
+    """The aisle of `_chairs_planner`: one coming east came through the west pinch and is held at the hold line of the east
+    one, which the one coming west claimed first. The line lies a little beyond the west pinch and its body (by the room
+    the bay has), and the crowd pushes the one waiting there back a little: it stays out of the west pinch, and held,
+    rather than being taken into it (where it is not held) and out of it again by turns as it is jostled, never going
+    on and keeping the one coming west waiting while it counts as inside."""
+    planner = _chairs_planner()
+    coming_west, coming_east = _walker(agent_factory, 1, 2.5), _walker(agent_factory, 2, -8.0)
+    targets = _go({1: WEST, 2: EAST})
+    planner.compute([coming_west, coming_east], targets)
+    coming_east.state.pose.x = -0.3
+    planner.compute([coming_west, coming_east], targets)
+    hold = _hold(planner, 2)
+    assert hold is not None and hold[0] == pytest.approx(-0.3, abs=0.3)
+    assert _hold(planner, 1) is None
+    coming_east.state.pose.x = -0.6
+    planner.compute([coming_west, coming_east], targets)
+    assert _hold(planner, 2) is not None
+    assert _hold(planner, 1) is None
