@@ -1522,6 +1522,18 @@ class NavMeshPlanner(GlobalPlanner):
         spot = points[0] + line * u
         return bool(self._cast(points[:1], -u[None], -line)[0] >= -line and self._router.clearance(spot[None])[0] >= body)
 
+    def _backs_out(self, way: TurnWay, narrow: Narrow, x: float, y: float, radius: float) -> bool:
+        """Whether a walker that moves along its heading only, standing at (x, y) inside `narrow`, can roll back to its hold
+        line: it reverses straight to the line's point on its route (`LocomotionExtension._reverse_heading`), so that way
+        must be clear of the walls and furniture by its body, `radius`, or by what it has where it stands if that is
+        less (a body pressed against a wall backs away from it). Where it is not, it cannot step back (`Narrow.retreat`)."""
+        assert self._router is not None
+        here = np.array([[x, y]], dtype=np.float64)
+        hx, hy, _, _ = self._way_at(way, narrow.line)
+        need = min(radius, float(self._router.clearance(here)[0]))
+        clear = float(self._router._seg_clear(here, np.array([[hx, hy]]), np.zeros(1, dtype=np.int64), 1, need)[0][0])
+        return clear >= need - VERIFY_EPS
+
     def _free_ends(self) -> np.ndarray:
         """The wall ends no other wall meets, at least `2 * MIN_BODY_RADIUS` from any other wall (the jambs of doors and
         openings in walls without thickness; a break in a wall too small for anyone to pass is none), (n, 2)."""
@@ -1644,6 +1656,8 @@ class NavMeshPlanner(GlobalPlanner):
                 phase = "near"
             else:
                 continue
+            if phase == "inside" and narrow.retreat and self._cannot_sidestep(agent) and not self._backs_out(way, narrow, pose.x, pose.y, radius):
+                narrow = attrs.evolve(narrow, retreat=False)
             seen[aid] = (s, radius, narrow, width, phase)
         tick = self._tick
         for aid in [a for a in self._turn_moved if a not in present]:

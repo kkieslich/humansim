@@ -231,11 +231,34 @@ class LocomotionExtension(PoolAware):
         rolling = self.back[held] & (left < 0.0)
         if rolling.any():
             rows = held[rolling]
-            theta = pool.theta[rows]
-            # a row that moves along its heading reverses; any other walks back against the route
-            along = (self.active[rows] & (self.kinematics[rows] == 1))[:, None]
-            way = np.where(along, np.column_stack([np.cos(theta), np.sin(theta)]), at[rolling, 2:4])
-            pool.vel[rows] = -np.minimum(REVERSE_SPEED, -left[rolling] / dt)[:, None] * way
+            speed = np.minimum(REVERSE_SPEED, -left[rolling] / dt)
+            # a row that moves along its heading reverses to its hold point; any other walks back against the route
+            along = self.active[rows] & (self.kinematics[rows] == 1)
+            way = at[rolling, 2:4].copy()
+            if along.any():
+                a_rows = rows[along]
+                theta, factor = self._reverse_heading(pool, a_rows, at[rolling][along, :2], speed[along], dt)
+                pool.theta[a_rows] = theta
+                speed[along] *= factor
+                way[along] = np.column_stack([np.cos(theta), np.sin(theta)])
+            pool.vel[rows] = -speed[:, None] * way
+
+    @staticmethod
+    def _reverse_heading(pool: AgentPool, rows: np.ndarray, point: np.ndarray, speed: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
+        """The heading of each `along_heading` row that reverses to `point`, and the share of its reverse `speed` it backs
+        at. It steers its back at the point, as a driver who looks over the shoulder: it turns at most as any turn of
+        this body allows (`pivot_angular_velocity` on the spot, `speed / min_turning_radius` rolling) and backs only as
+        much as its back faces the point (the cosine; none while the point is beside or ahead of it, where it turns on
+        the spot). So it backs along the line from where it stands to the point, the way it came in, rather than along
+        whatever heading it had: a heading the local planner turned towards the route ahead would carry its back off
+        the route and into the furniture beside the narrow stretch."""
+        away = pool.pos[rows] - point
+        target = np.arctan2(away[:, 1], away[:, 0])
+        theta = pool.theta[rows]
+        delta = np.arctan2(np.sin(target - theta), np.cos(target - theta))
+        max_d = np.maximum(pool.pivot_angular_velocity[rows], speed / np.maximum(pool.min_turning_radius[rows], 1e-9)) * dt
+        theta = theta + np.clip(delta, -max_d, max_d)
+        return theta, np.maximum(np.cos(target - theta), 0.0)
 
     def constrain(self, pool: AgentPool, dt: float, provides_heading: np.ndarray) -> None:
         rows = self._rows()
