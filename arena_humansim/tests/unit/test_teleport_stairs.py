@@ -10,7 +10,9 @@ import pytest
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.pool import KIND_ROBOT, AgentPool
 from arena_humansim.core.teleport_zones import FLIGHT_WAIT_GAP, LANDING_BACKOFF, LANDING_STEP, STAIR_SPEED, Phase, TeleportZones, Transfer, Zone
+from arena_humansim.global_planner import GlobalPlanner
 from arena_humansim.global_planner.dijkstra import DijkstraPlanner
+from arena_humansim.global_planner.navmesh import NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D, Segments
 
 GOAL_B = Pose2D(x=27.0, y=2.0)
@@ -78,7 +80,7 @@ def planner() -> DijkstraPlanner:
     return p
 
 
-def _walker(agent_factory: Callable[..., BaseAgent], planner: DijkstraPlanner, aid: int, x: float, y: float, climbs: tuple[str, ...] = ("stairs", "escalator"), kind: int = 0) -> BaseAgent:
+def _walker(agent_factory: Callable[..., BaseAgent], planner: GlobalPlanner, aid: int, x: float, y: float, climbs: tuple[str, ...] = ("stairs", "escalator"), kind: int = 0) -> BaseAgent:
     agent = agent_factory(agent_id=aid, x=x, y=y)
     agent.global_planner = planner
     agent.params = attrs.evolve(agent.params, climbs=climbs)
@@ -462,6 +464,35 @@ def test_crossing_a_joined_pair_steers_straight_on_until_the_far_half_is_left(ag
     out = tz.steer([walker], cmds)
     assert 1 not in tz.transfers and 1 not in tz.through and out[1].target_pose == EAST
     assert tz._walks[1][0] == (EAST.x, EAST.y)
+
+
+@pytest.mark.parametrize("navmesh", [False, True])
+def test_a_walker_just_past_a_joined_seam_has_a_route_on_its_own_side_while_it_stands(agent_factory: Callable[..., BaseAgent], navmesh: bool) -> None:
+    """The seam is a wall to the planner. Past it, the target was still the walk-to point short of it on the first half,
+    behind that wall: the planner found no route there and, once the walker stood 2 s (meeting someone head on), warned
+    that it stands for good, though it walks on at its `through` point. Now the planner's target is that point."""
+    sealed: GlobalPlanner = _gated(_hall(False, STEPS), _steps())
+    if navmesh:
+        sealed = NavMeshPlanner(inflation_radius=0.3)
+        sealed.set_walls([*_hall(False, STEPS), *_zones(_steps()).gates])
+        sealed.set_timing(0.05, 8.0)
+    tz = _zones(_steps())
+    walker = _walker(agent_factory, sealed, 1, 5.0, 3.6)
+    cmds = _go([walker], Pose2D(x=25.0, y=3.6))
+    tz.steer([walker], cmds)
+    walker.state.pose = Pose2D(x=14.0, y=3.6)
+    short = tz.steer([walker], cmds)[1].target_pose
+    assert tz.transfers[1].aboard and short.x < 15.0
+    walker.state.pose = Pose2D(x=15.2, y=3.5)
+    for _ in range(60):
+        out = tz.steer([walker], cmds)
+        sealed.compute([walker], out)
+        assert tz.transfers[1].aboard and out[1].target_pose == tz.through[1]
+        assert (tz.through[1].x, tz.through[1].y) == pytest.approx((20.0, 3.5))
+        assert not sealed.unroutable()
+    assert not sealed.stood
+    walker.state.pose = Pose2D(x=14.6, y=3.5)
+    assert tz.steer([walker], cmds)[1].target_pose == short
 
 
 def test_a_walker_pushed_back_out_of_the_mouth_boards_again(agent_factory: Callable[..., BaseAgent], floor: DijkstraPlanner) -> None:

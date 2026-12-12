@@ -330,7 +330,7 @@ class TeleportZones:
         return frozenset(self._flights)
 
     def steer(self, agents: Sequence[BaseAgent], cmds: dict[int, HighLevelCommand], now: float | None = None) -> dict[int, HighLevelCommand]:
-        """Commands with each transferring pedestrian's target swapped for its cabin's wait pose or spot inside, or its stair's lane point on the hold line, short of the seam on a pair joined in place, a flier's for its landing. `through` holds the subgoals that bypass the planners.
+        """Commands with each transferring pedestrian's target swapped for its cabin's wait pose or spot inside, or its stair's lane point on the hold line, short of the seam on a pair joined in place (its `through` point once past that seam), a flier's for its landing. `through` holds the subgoals that bypass the planners.
 
         With `route_choice`, `now` [s] paces each walker's choice between walking and riding (no pacing without it)."""
         self.through = {}
@@ -457,9 +457,14 @@ class TeleportZones:
                 transfer = self.transfers[aid] = Transfer(goal=goal, zone=edge[0], destination=edge[1], ride=ride, side=self.zones[edge[0]].across(*near))
         z = self.zones[transfer.zone]
         if z.kind:
-            out[aid] = attrs.evolve(cmd, target_pose=self._inner(z, transfer.side))
+            target = self._inner(z, transfer.side)
             if transfer.aboard:
-                self.through[aid] = z.point(z.length + self.zones[transfer.destination].length + THROUGH_CLEAR, z.across(*near))
+                through = self.through[aid] = z.point(z.length + self.zones[transfer.destination].length + THROUGH_CLEAR, z.across(*near))
+                # past the seam the planner takes it as a wall (`gates`) with the walk-to point behind it: its target is
+                # the point the walker is steered at, on its own side, or it finds no route there and calls it standing
+                if z.along(*near) > z.length:
+                    target = through
+            out[aid] = attrs.evolve(cmd, target_pose=target)
             return
         out[aid] = attrs.evolve(cmd, target_pose=z.wait if transfer.phase in (Phase.WALK, Phase.WAIT) else z.slots[transfer.slot])
 
