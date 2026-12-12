@@ -49,7 +49,7 @@ A subclass implements only `_has_map` and `_plan`. The base class owns everythin
 - `get_cached_paths` is optional, only used for visualization.
 - `passage_commands` is optional, default empty. It returns what the last `compute` asks of an agent's locomotion: steer along the route, stop at a hold point, roll back behind it. Only `navmesh` fills it, see [Walls, lanes and narrow passages](#walls-lanes-and-narrow-passages).
 - `WallAware.set_walls(segments)` invalidates any grid / graph caches through `_forget_paths`.
-- `forget_agents` drops every agent's cached path and goal. The node calls it at a remove-all and at a plain `reset`, which number the next crowd from 1 again, so no new agent starts on the path and goal cached for the old agent with its id.
+- `forget_agents` forgets the crowd: the planner is as before its first walker, with its map and settings. The node calls it at a remove-all and at a plain `reset`, which number the next crowd from 1 again, so no new agent starts on the path and goal cached for the old agent with its id, and the congestion updates count from the new crowd's start: the same seed gives the same crowd however long the planner ran before. Whatever a planner keeps per walker or per crowd is reset there.
 - `configure` is optional, default is a no-op. The node calls it with all three params at startup and at every `reset`.
 
 ## Parameters

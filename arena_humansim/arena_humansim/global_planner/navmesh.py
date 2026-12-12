@@ -2034,6 +2034,7 @@ class NavMeshPlanner(GlobalPlanner):
         """How much slower than at free flow walkers move through each mesh edge, from the density of `positions` within
         `CONGESTION_RADIUS` of its middle by Weidmann's relation (capped at `CONGESTION_CAP`); None without anyone."""
         assert self._mesh is not None
+        self._crowd = None
         if not len(positions):
             return None
         from scipy.spatial import cKDTree  # pyright: ignore[reportAttributeAccessIssue]  # scipy exports it from a compiled module the checker cannot see
@@ -2109,12 +2110,37 @@ class NavMeshPlanner(GlobalPlanner):
 
     def forget_agents(self) -> None:
         super().forget_agents()
-        self._rounded.clear()
-        self._round_side.clear()
-        self._turn_queue_depth.clear()
+        # the crowd's weight on the routes, and when it is weighed next
+        self._crowd = None
+        self._set_slowdown(None)
+        for nogo in self._nogo.values():
+            self._nogo_congestion(nogo)
+        self._congestion_tick = 0
+        self._congestion_updated = False
+        # what is kept per walker
+        self._routed.clear()
         self._route_slow.clear()
         self._lost.clear()
-        self._congestion_updated = False
+        self._gates.clear()
+        self._filed.clear()
+        self._class_of.clear()
+        self._manners.clear()
+        self._sides.clear()
+        self._pivots.clear()
+        self._ways.clear()
+        self._shapes.clear()
+        self._claims.clear()
+        self._commands.clear()
+        self._gives_way.clear()
+        self._turn_ways.clear()
+        self._turn_claims.clear()
+        self._turn_moved.clear()
+        self._turn_held.clear()
+        self._turn_queue_depth.clear()
+        self._turn_passages.clear()
+        self._rounded.clear()
+        self._round_side.clear()
+        self._robot_routers.clear()
 
     def _reroute(self, agents: list, goals: dict[int, Pose2D], high_level_commands: dict[int, HighLevelCommand]) -> None:
         """Routes of walkers blocked by a robot standing still (`_note_blockers`) go round it instead of into it.
