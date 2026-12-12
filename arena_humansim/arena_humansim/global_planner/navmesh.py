@@ -2136,6 +2136,8 @@ class NavMeshPlanner(GlobalPlanner):
         self._turn_claims.clear()
         self._turn_moved.clear()
         self._turn_held.clear()
+        self._turn_out.clear()
+        self._turn_rolled.clear()
         self._turn_queue_depth.clear()
         self._turn_passages.clear()
         self._rounded.clear()
