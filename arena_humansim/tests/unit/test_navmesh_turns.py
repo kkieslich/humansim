@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from arena_humansim.core.agents.base import BaseAgent
+from arena_humansim.core.agents.types import SampledLocomotion
 from arena_humansim.global_planner import LANE_WEIGHT
 from arena_humansim.global_planner.navmesh import PASS_GAP, TURN_HOLD, TURN_STUCK_S, TURN_YIELD_S, Narrow, NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
@@ -402,3 +403,29 @@ def test_one_jammed_inside_that_cannot_step_back_keeps_no_one_waiting(agent_fact
         states.append((_hold(planner, 2) is not None, command is not None and command.back))
     assert states[0] == (True, False)
     assert states[-1] == (False, False)
+
+
+def test_a_wheelchair_whose_way_back_cuts_a_corner_is_not_sent_back(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A corridor 1.2 m wide that bends round a corner, too narrow for a wheelchair and an adult to pass. The wheelchair
+    came in from the east hall, went round the bend and meets an adult coming down from the north hall; it came less
+    far, so it would be the one to roll back. It can only reverse straight to its hold line in the east hall
+    (`LocomotionExtension._reverse_heading`), and that line cuts the inner corner within its body: it cannot step back
+    (`Narrow.retreat`), so the adult, who can, walks back instead."""
+    outline = [(1.5, -5.0), (11.5, -5.0), (11.5, 5.0), (1.5, 5.0), (1.5, 0.6), (0.6, 0.6), (0.6, 6.0), (5.0, 6.0), (5.0, 16.0), (-5.0, 16.0), (-5.0, 6.0), (-0.6, 6.0), (-0.6, -0.6), (1.5, -0.6)]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls(list(zip(outline, outline[1:] + outline[:1], strict=True)))
+    planner.set_timing(0.05, 8.0)
+    chair = agent_factory(agent_id=1, x=8.0, y=0.0)
+    chair.state.pose.theta = math.pi
+    chair.params = attrs.evolve(chair.params, agent_radius=0.325, locomotion=SampledLocomotion(active=True, kinematics=1, footprint_length=1.1))
+    adult = _walker(agent_factory, 2, 0.0, 12.0)
+    adult.state.pose.theta = -math.pi / 2.0
+    targets = _go({1: (0.0, 12.0), 2: (8.0, 0.0)})
+    planner.compute([chair, adult], targets)
+    chair.state.pose.x, chair.state.pose.y, chair.state.pose.theta = 0.0, 1.0, math.pi / 2.0
+    adult.state.pose.x, adult.state.pose.y = 0.0, 2.6
+    planner.compute([chair, adult], targets)
+    hold = planner.passage_commands().get(1)
+    assert hold is None or not hold.back, f"sent back towards {hold.hold}"
+    command = planner.passage_commands().get(2)
+    assert command is not None and command.back

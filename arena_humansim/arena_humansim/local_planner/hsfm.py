@@ -17,10 +17,28 @@ if TYPE_CHECKING:
 
 _EPS = 1e-6
 _MAX_TOTAL_DEVIATION = math.pi / 2.0
+#: A heading more than this off the body's own lies behind it [rad]
+_QUARTER_TURN = math.pi / 2.0
 
 
 def _wrap(angle: np.ndarray) -> np.ndarray:
     return np.arctan2(np.sin(angle), np.cos(angle))
+
+
+def _round_by_bearing(err: np.ndarray, to_goal: np.ndarray) -> np.ndarray:
+    """The turn `err` (wrapped, the shorter way round) to a heading the total force asks for, taken the way round the
+    goal bearing lies (`to_goal`, the bearing less the heading, wrapped) where that heading is behind the body (more than
+    a quarter turn off).
+
+    Half a turn off, which way round is shorter flips with any small change of the heading asked for, and that heading
+    turns with the body: the walls push on the ends of a long body (`axial_offset`), and the push turns as the body
+    turns. Turning the shorter way at every tick, the body brakes its turn at each flip and rocks about its heading for
+    good instead of turning round (an `along_heading` body gets no forward speed beyond a quarter turn, so it stands; a
+    wheelchair facing away from its way beside a chair stood 135 s). Which way round the goal lies does not change as the
+    body turns on the spot, so the turn goes on until the heading asked for is ahead of the body."""
+    way = np.sign(to_goal)
+    behind = (np.abs(err) > _QUARTER_TURN) & (err * way < 0.0)
+    return np.where(behind, err + way * 2.0 * math.pi, err)
 
 
 class HSFMPlanner(SFMPlanner):
@@ -151,6 +169,10 @@ class HSFMPlanner(SFMPlanner):
         )
 
         err = _wrap(self._desired_heading(pool, f_att, total_f, at_goal) - theta)
+        by_total = (self._heading_source[:n] >= 0.5) & ~at_goal
+        if np.any(by_total):
+            d_goal = pool.goal_pos[:n] - pool.pos[:n]
+            err = np.where(by_total, _round_by_bearing(err, _wrap(np.arctan2(d_goal[:, 1], d_goal[:, 0]) - theta)), err)
 
         alpha = k_ang * err - k_ang_d * omega_arr
         omega_arr = omega_arr + alpha * dt
@@ -235,6 +257,9 @@ class HSFMPlanner(SFMPlanner):
                 else:
                     theta_des = math.atan2(f_att_y, f_att_x)
                 err = math.atan2(math.sin(theta_des - theta), math.cos(theta_des - theta))
+                if from_total:
+                    to_goal = math.atan2(goal.y - agent.state.pose.y, goal.x - agent.state.pose.x) - theta
+                    err = float(_round_by_bearing(np.array([err]), np.array([math.atan2(math.sin(to_goal), math.cos(to_goal))]))[0])
                 omega = self._omega.get(aid, 0.0)
                 alpha = lp["angular_gain"] * err - lp["angular_damping"] * omega
                 omega += alpha * dt

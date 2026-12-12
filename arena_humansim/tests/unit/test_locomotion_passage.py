@@ -143,3 +143,25 @@ def test_hold_rows_follow_swap_remove(agent_factory: Callable[..., BaseAgent]) -
     assert ext.hold[0] and ext.back[0] and pool.steer_to_goal[0]
     assert ext.hold_at[0].tolist() == [5.0, 0.0, 1.0, 0.0]
     assert math.isclose(pool.pos[0, 0], 3.0)
+
+
+def test_a_chair_told_to_roll_back_reverses_to_its_hold_point_whatever_way_it_faces(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A wheelchair inside a narrow stretch, told to roll back to its hold point straight behind it, faces 0.6 rad off its
+    route, and its local planner keeps turning it that way (to the route ahead, as HSFM steers it). It steers its back at
+    the hold point and backs along the line to it, the way it came in, on its wheels (only along its heading): backing
+    along the heading it had would carry it 0.7 m off its route, into the furniture beside a narrow stretch."""
+    pool, ext = _pool(_chair(agent_factory, 1, x=1.0))
+    pool.theta[0] = 0.6
+    ext.set_passage(pool, {1: PassageCommand(hold=(0.0, 0.0, 1.0, 0.0), back=True)})
+    worst = 0.0
+    for _ in range(200):
+        pool.vel[:1] = (0.9, 0.0)
+        pool.theta[0] += float(np.clip(0.6 - pool.theta[0], -1.0 * DT, 1.0 * DT))
+        ext.constrain(pool, DT, np.ones(1, dtype=np.bool_))
+        heading = np.array([math.cos(pool.theta[0]), math.sin(pool.theta[0])])
+        assert abs(pool.vel[0, 0] * heading[1] - pool.vel[0, 1] * heading[0]) < 1e-12
+        assert pool.vel[0] @ heading <= 1e-12
+        pool.pos[:1] += pool.vel[:1] * DT
+        worst = max(worst, abs(float(pool.pos[0, 1])))
+    assert pool.pos[0, 0] == pytest.approx(0.0, abs=REVERSE_SPEED * DT + 1e-9)
+    assert worst < 0.05, f"{worst:.2f} m off the line back to its hold point"
