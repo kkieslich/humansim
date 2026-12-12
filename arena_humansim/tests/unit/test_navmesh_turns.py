@@ -5,6 +5,7 @@ wide enough for the two bodies is taken without waiting."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import attrs
@@ -13,7 +14,7 @@ import pytest
 
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.global_planner import LANE_WEIGHT
-from arena_humansim.global_planner.navmesh import TURN_HOLD, TURN_STUCK_S, TURN_YIELD_S, Narrow, NavMeshPlanner
+from arena_humansim.global_planner.navmesh import PASS_GAP, TURN_HOLD, TURN_STUCK_S, TURN_YIELD_S, Narrow, NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
 WEST, EAST = (-12.0, 0.0), (12.0, 0.0)
@@ -301,3 +302,103 @@ def test_a_walker_with_its_back_to_a_dead_end_is_not_sent_back_into_it(at: tuple
     command = planner.passage_commands().get(1)
     assert command is None or not command.back, f"sent back towards {command.hold}"
     assert _hold(planner, 2) is not None
+
+
+def _off(hold: tuple[float, float, float, float], route: np.ndarray) -> float:
+    """How far the hold point lies from the route `route` (n, 2) [m]."""
+    a, leg = route[:-1], np.diff(route, axis=0)
+    u = np.clip(((hold[0] - a[:, 0]) * leg[:, 0] + (hold[1] - a[:, 1]) * leg[:, 1]) / np.maximum((leg**2).sum(axis=1), 1e-12), 0.0, 1.0)
+    return float(np.hypot(a[:, 0] + u * leg[:, 0] - hold[0], a[:, 1] + u * leg[:, 1] - hold[1]).min())
+
+
+def _aisle_planner() -> NavMeshPlanner:
+    """Two halls of 10 x 10 m joined by an aisle 2.2 m wide and 10 m long (between a wall and a row of desks), in which a
+    chair standing out 1.2 m from its north side leaves 1.0 m over x -0.25..0.25: too narrow for two adults to pass."""
+    h = 1.1
+    outline = [(-15.0, -5.0), (-5.0, -5.0), (-5.0, -h), (5.0, -h), (5.0, -5.0), (15.0, -5.0), (15.0, 5.0), (5.0, 5.0), (5.0, h), (-5.0, h), (-5.0, 5.0), (-15.0, 5.0)]
+    chair = [(-0.25, -0.1), (0.25, -0.1), (0.25, h), (-0.25, h)]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls([*zip(outline, outline[1:] + outline[:1], strict=True), *zip(chair, chair[1:] + chair[:1], strict=True)])
+    planner.set_timing(0.05, 8.0)
+    return planner
+
+
+def test_one_waiting_in_an_aisle_stands_beside_the_way_out_of_the_stretch(agent_factory: Callable[..., BaseAgent]) -> None:
+    """Beside the chair the aisle leaves room for the one waiting to stand aside, though not the comfort radius (0.6 m)
+    from the wall and the chair. It stands there, clear of the route of the one coming out of the stretch by both bodies
+    and `PASS_GAP`, not on its own route, where it would block the walker it waits for (and both stand for good)."""
+    planner = _aisle_planner()
+    inside = _walker(agent_factory, 1, 0.0, -0.6)
+    waiting = _walker(agent_factory, 2, -3.5, 0.0)
+    planner.compute([inside, waiting], _go({1: WEST, 2: EAST}))
+    assert _hold(planner, 1) is None
+    hold = _hold(planner, 2)
+    assert hold is not None
+    gap = _off(hold, planner._path_cache[1][2])
+    assert gap >= 0.25 + 0.25 + PASS_GAP, f"waits at ({hold[0]:.2f}, {hold[1]:.2f}), {gap:.2f} m from the way out"
+
+
+def test_one_waiting_where_a_doorway_leaves_no_room_beside_its_route_waits_further_back(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A door 1.0 m wide (in a wall 0.2 m thick) at the end of a vestibule 1.5 m wide and 1.5 m deep: at the hold point,
+    1 m before the door, the vestibule leaves no room beside the route, the hall behind it does. The one waiting stands
+    in the hall beside its route, clear of the way out of the one coming through the door, not on its route in the
+    vestibule."""
+    outline = [(-10.0, -5.0), (-1.5, -5.0), (-1.5, -0.75), (0.0, -0.75), (0.0, -0.5), (0.2, -0.5), (0.2, -5.0), (10.0, -5.0), (10.0, 5.0), (0.2, 5.0), (0.2, 0.5), (0.0, 0.5), (0.0, 0.75), (-1.5, 0.75), (-1.5, 5.0), (-10.0, 5.0)]
+    walls = list(zip(outline, outline[1:] + outline[:1], strict=True))
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls(walls)
+    planner.set_timing(0.05, 8.0)
+    inside = _walker(agent_factory, 1, 0.1)
+    waiting = _walker(agent_factory, 2, -4.0)
+    planner.compute([inside, waiting], _go({1: (-8.0, 0.0), 2: (6.0, 0.0)}))
+    assert _hold(planner, 1) is None
+    hold = _hold(planner, 2)
+    assert hold is not None
+    gap = _off(hold, planner._path_cache[1][2])
+    assert gap >= 0.25 + 0.25 + PASS_GAP, f"waits at ({hold[0]:.2f}, {hold[1]:.2f}), {gap:.2f} m from the way out"
+    assert hold[0] < -1.5
+
+
+def test_one_jammed_inside_by_one_waiting_for_it_rolls_back_once_the_other_end_has_the_passage(agent_factory: Callable[..., BaseAgent]) -> None:
+    """The one inside got the passage first, then its end yielded it (`TURN_YIELD_S`) and it stands near the far mouth,
+    face to face with the one waiting there, which waits for it to come out. Neither moves: after `TURN_STUCK_S` the one
+    inside rolls back behind its hold line and the end that has the passage goes, instead of both waiting for good."""
+    planner = _planner(1.0)
+    inside = _walker(agent_factory, 1, 4.5)
+    waiting = _walker(agent_factory, 2, 8.0)
+    planner.compute([inside, waiting], _go({1: EAST, 2: WEST}))
+    hold = _hold(planner, 2)
+    assert hold is not None
+    waiting.state.pose.x, waiting.state.pose.y = hold[0], hold[1]
+    assert math.hypot(hold[0] - 4.5, hold[1]) < 2.0
+    states = []
+    for _ in range(int((TURN_YIELD_S + TURN_STUCK_S) / 0.05) + 40):
+        planner.compute([inside, waiting], _go({1: EAST, 2: WEST}))
+        command = planner.passage_commands().get(1)
+        states.append((_hold(planner, 2) is not None, command is not None and command.back))
+    assert states[0] == (True, False)
+    assert states[-1] == (False, True)
+
+
+def test_one_jammed_inside_that_cannot_step_back_keeps_no_one_waiting(agent_factory: Callable[..., BaseAgent]) -> None:
+    """The fountain corner of `test_a_walker_with_its_back_to_a_dead_end_is_not_sent_back_into_it`: the one leaving has
+    its back to the dead end and stands face to face with the one coming, which has the passage and waits for it to come
+    out. After `TURN_STUCK_S` it keeps no one waiting (it cannot roll back), instead of both waiting for good."""
+
+    def box(x0: float, y0: float, x1: float, y1: float) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        return list(zip(ring, ring[1:] + ring[:1], strict=True))
+
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls([*box(4.2, 19.5, 11.35, 25.5), *box(9.13, 19.6, 10.35, 20.44), *box(10.43, 21.47, 11.27, 22.69), *box(10.93, 20.36, 11.27, 20.78)])
+    planner.set_timing(0.05, 8.0)
+    coming = _walker(agent_factory, 2, 9.18, 21.01)
+    planner.compute([coming], _go({2: (10.26, 20.71)}))
+    leaving = _walker(agent_factory, 1, 10.5, 20.9)
+    states = []
+    for _ in range(int(TURN_STUCK_S / 0.05) + 40):
+        planner.compute([coming, leaving], _go({1: (6.0, 23.0), 2: (10.26, 20.71)}))
+        command = planner.passage_commands().get(1)
+        states.append((_hold(planner, 2) is not None, command is not None and command.back))
+    assert states[0] == (True, False)
+    assert states[-1] == (False, False)

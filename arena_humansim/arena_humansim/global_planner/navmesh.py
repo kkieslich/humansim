@@ -449,6 +449,8 @@ class NavMeshPlanner(GlobalPlanner):
         self._turn_claims: dict[int, tuple[float, float, int]] = {}
         self._turn_moved: dict[int, tuple[float, float, int]] = {}
         self._turn_held: set[int] = set()
+        #: the walkers inside a passage sent back behind their hold line for keeping the end that has it waiting (`_take_turns`)
+        self._turn_rolled: set[int] = set()
         self._turn_queue_depth: dict[tuple[int, int], int] = {}
         self._turn_passages: list[TurnPassage] = []
         #: the stair and escalator halves (name: kind, footprint), per set of halves an agent class does not climb its
@@ -1732,6 +1734,7 @@ class NavMeshPlanner(GlobalPlanner):
                         back.add(aid)
         serving: dict[int, int] = {}
         active_turn: dict[int, bool] = {}
+        rolled: set[int] = set()
         for r_id, members in passages.items():
             passage = passage_of[r_id]
             contested = [a for a in members if against[a]]
@@ -1750,6 +1753,21 @@ class NavMeshPlanner(GlobalPlanner):
                 passage.first = min(opp)[1] if opp else -1
             else:
                 self._serve(passage, contested, seen, claims, way_of, back, stuck, tick)
+            # One of the other end inside, face to face for TURN_STUCK_S with one of the end that has the passage (which
+            # waits for it to come out, so neither moves): it rolls back behind its hold line, as the jammed walker of the
+            # serving end does above, and keeps rolling back until it is out (or its end has the passage again), so that
+            # the end that has the passage goes. One that cannot step back (`Narrow.retreat`) keeps no one waiting, as
+            # one stuck for another reason.
+            for a in contested:
+                if (a in mouth_jammed or a in self._turn_rolled) and passage.serving not in (0, way_of[a]) and seen[a][4] == "inside":
+                    if not seen[a][2].retreat:
+                        stuck.add(a)
+                        continue
+                    if a in mouth_jammed:
+                        pose = present[a].state.pose
+                        self._turn_moved[a] = (pose.x, pose.y, tick)
+                    back.add(a)
+                    rolled.add(a)
             has_active = passage.serving != 0 and any(a not in stuck for a in contested)
             for aid in members:
                 serving[aid] = passage.serving
@@ -1794,6 +1812,7 @@ class NavMeshPlanner(GlobalPlanner):
                     goals[aid] = Pose2D(x=x, y=y, theta=goals[aid].theta)
             self._commands[aid] = PassageCommand(hold=(x, y, ux, uy), back=aid in back)
         self._turn_held = held
+        self._turn_rolled = rolled
 
     def _turn_passage(self, members: list[int], seen: dict, tick: int) -> TurnPassage:
         """The passage the narrow stretches of `members` belong to: the one of the last call within `TURN_SAME` of them, or
@@ -1854,7 +1873,12 @@ class NavMeshPlanner(GlobalPlanner):
     def _wait_spot(self, way: TurnWay, narrow: Narrow, width: float, radius: float, place: int) -> tuple[float, float, float, float]:
         """Where a walker waits for its turn, `place` walkers from the mouth: `TURN_HOLD` and one body plus `PASS_GAP`
         per walker ahead of it before the stretch, beside the line through the mouth on the lane side (the other side, or
-        clamped inside the room walls when the queue exceeds the room depth), and the route's direction there."""
+        clamped inside the room walls when the queue exceeds the room depth), and the route's direction there.
+
+        Beside the line, so that the walker it waits for passes it on its way out: a spot its body fits in and gets to
+        from the line. Where neither side has one (a doorway, a pinch between furniture) it waits further back along its
+        route, one place at a time up to `LINE_UP` before the stretch, at the first spot beside the line; only where there
+        is none within that does it wait on the line."""
         assert self._router is not None
         step = 2.0 * radius + PASS_GAP
         raw_arc = narrow.start - TURN_HOLD - place * step
@@ -1862,17 +1886,22 @@ class NavMeshPlanner(GlobalPlanner):
         lateral = width / 2.0 + radius + PASSING_GAP
         need = radius + LANE_WALL_GAP
 
-        # Always try raw_arc first (preserves exact queue ordering in open halls even when raw_arc < 0), falling back to
-        # clamped in-room arcs only when raw_arc projects past a room wall.
-        arcs = [raw_arc]
+        # Always try raw_arc first (preserves exact queue ordering in open halls even when raw_arc < 0), then further back
+        # where the floor beside the line does not reach, falling back to clamped in-room arcs only when raw_arc projects
+        # past a room wall.
+        arcs = [(raw_arc, False)]
+        back = raw_arc - step
+        while back >= narrow.start - LINE_UP - 1e-9:
+            arcs.append((back, False))
+            back -= step
         clamped = max(0.0, min(narrow.start - TURN_HOLD, float(way.at[-1])))
         if abs(clamped - raw_arc) > 1e-6:
-            arcs.append(clamped)
+            arcs.append((clamped, True))
 
-        for idx_arc, arc in enumerate(arcs):
+        for arc, folded in arcs:
             x, y, ux, uy = self._way_at(way, arc)
             here = np.array([x, y])
-            extra = (place // 3) * (2.0 * radius + 0.1) if idx_arc > 0 else 0.0
+            extra = (place // 3) * (2.0 * radius + 0.1) if folded else 0.0
             lat = lateral + extra
             cands = [(x - side * lat * uy, y + side * lat * ux), (x + side * lat * uy, y - side * lat * ux)]
             if extra > 0.0:
@@ -1882,8 +1911,11 @@ class NavMeshPlanner(GlobalPlanner):
             if not in_room:
                 continue
             clear_here = bool(self._router.clearance(here[None])[0] >= need)
-            los = self._router.line_of_sight(np.repeat(here[None], len(spots), 0), spots) if clear_here else np.zeros(len(spots), dtype=bool)
-            fits = (self._router.clearance(spots) >= need) & los
+            # the body gets there from the line: `need` clear of the walls all the way (not the comfort radius, which no
+            # spot within it of a wall keeps: beside an aisle the walker would stand on the line, in the way out)
+            n = len(spots)
+            reach = self._router._seg_clear(np.repeat(here[None], n, 0), spots, np.arange(n), n, need)[0] >= need - VERIFY_EPS if clear_here else np.zeros(n, dtype=bool)
+            fits = (self._router.clearance(spots) >= need) & reach
             for spot, ok in zip(spots, fits.tolist(), strict=True):
                 if ok:
                     return float(spot[0]), float(spot[1]), ux, uy
