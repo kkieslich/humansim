@@ -4,6 +4,8 @@ Each `.yaml` file defines one agent type. Types are *distributions*, not fixed p
 
 ## Fields
 
+Values of the mobility-aid types and their sources: [SOURCES.md](SOURCES.md).
+
 Physical:
 
 - `desired_velocity`, `max_velocity` (m/s)
@@ -20,16 +22,20 @@ Perception (`perception:`):
 - `vision_range` (m)
 - `vision_fov` (degrees, full angle - 360 = omnidirectional)
 - `proximity_sense` (m) - near-field detection radius independent of FOV.
-- `vision_occlusion` (bool, not a distribution) - whether walls block line of sight.
-- `robot_awareness` - how this agent perceives robots. Accepts a preset name, `blind`, a boolean (`true` is `normal`, `false` is `blind`), a mapping of shifts, or a list of weighted entries for a crowd mixture. Mapping keys are `detection`, `fov`, `repulsion` and `reaction`; each value is a number of sigmas or a `{mean, std, clip_low, clip_high}` distribution of sigmas, and omitted keys stay at 0. A sigma is the agent's own spread of that dimension, so `detection: -2` moves the robot range by two times the `vision_range` std.
+- `vision_occlusion` (bool, not a distribution) - whether walls block line of sight. With it, walls also block the cane.
+- `cane_reach`, `cane_width` (m, default 0 = off) - the cane's sweep: the agent touches anything whose disc reaches into the rectangle `cane_reach` ahead and `cane_width` across.
+- `robot_awareness` - how this agent perceives robots. Accepts a preset name, `blind`, a boolean (`true` is `normal`, `false` is `blind`), a mapping of shifts, or a list of weighted entries for a crowd mixture. Mapping keys are `detection`, `fov`, `repulsion`, `reaction`, `blind` and `yields`; each value is a number of sigmas or a `{mean, std, clip_low, clip_high}` distribution of sigmas, and omitted keys stay at 0. A sigma is the agent's own spread of that dimension, so `detection: -2` moves the robot range by two times the `vision_range` std.
   - `detection`: robot detection range, from `vision_range`; never past the agent's own range.
   - `fov`: robot field of view, from `vision_fov`, clipped to 0-360 degrees.
   - `repulsion`: gain on the SFM repulsion strength A against robots, `1 + sigmas x (std / mean)` of `repulsion_strength` (the SFM default when the planner declares none), floored at 0. ORCA scales its robot clearance by the same gain.
   - `reaction`: gain on the SFM repulsion range B against robots, `1 + sigmas x (std / mean)` of `repulsion_range` (same fallback), floored at 0.05. A larger B starts avoiding robots earlier.
   - `blind: true` removes robots from perception entirely.
+  - `yields: false` keeps the robot in perception but drops all avoidance of it: zero SFM repulsion, and ORCA leaves it out.
+  - Sensing the robot (`blind`, `detection`, `fov` and the perception channels above) and yielding to it (`yields`, `repulsion`, `reaction`) are separate, so a scenario can swap one without the other.
   - The former scalar keys (a numeric `robot_awareness`, `robot_repulsion_gain`, `robot_fov_gain` and `robot_reaction_gain`) are removed; the shifts above replace them.
+- `robot_response` - what the agent does with a robot it perceives (SFM planner). `avoid` (default) steers around it. `halt` never steers around it: the agent brakes to a stop while the robot is ahead of its heading and walks at `HALT_SLOW_FACTOR` (0.5) of its desired speed while the robot is beside or behind it, until the robot leaves its perception. Used by the long-cane users, who notice a robot only at close range and rely on others to give way, and by the walking-frame user, who cannot step sideways without lifting the frame.
 
-Built-in presets for robot awareness: `blind`, `distracted`, `normal`, `interested`, `aggressive`, `scared`. Their shifts are listed under the archetypes below.
+Built-in presets for robot awareness: `blind`, `distracted`, `normal`, `interested`, `aggressive`, `scared`, `not_yielding` (senses the robot, does not give way). Their shifts are listed under the archetypes below.
 
 ### Per-planner robot interaction capability matrix
 
@@ -40,6 +46,8 @@ Built-in presets for robot awareness: `blind`, `distracted`, `normal`, `interest
 | `robot_awareness` `fov` | robot cone, pruned in perception | ignored | asymmetric field of view against robots |
 | `robot_awareness` `reaction` | gain on repulsion range B against robots | gain on velocity obstacle time horizon against robots | how early the agent starts avoiding robots |
 | `robot_awareness` `blind` | no robot perception | no robot perception | robots are invisible to the agent |
+| `robot_awareness` `yields: false` | zero repulsion against robots | robots left out | the agent senses robots but does not give way |
+| `cane_reach` | add neighbours in perception | widen the robot distance cutoff, any bearing | cane touch |
 
 > Note: ORCA builds its private neighbor list and solves instantaneous geometric velocity obstacles, so it reads `detection`, `blind`, `repulsion` and `reaction`; `fov` acts only through the perception-gated planners.
 
@@ -346,7 +354,7 @@ For a `dynamic:` scenario entry, `ArenaHumanDynamicObstacle.sample_params` (in [
 ## Included types
 
 - `adult` - nominal pedestrian (desired 1.1 m/s, 5 m vision, 180deg FOV).
-- `elder` - slower, narrower FOV, longer SFM relaxation. Demonstrates how heterogeneity drops out of a handful of distribution tweaks.
+- `elder` - slower, narrower FOV, longer SFM relaxation, and weaker, later avoidance than `adult` (older adults start avoiding about 1 m later and leave most of it to the other person). Demonstrates how heterogeneity drops out of a handful of distribution tweaks.
 - `child` - small body (0.18 m), wide speed spread (0.4-1.8 m/s), 3 m vision, weaker SFM repulsion.
 - `hurried` - fast (desired 1.7 m/s), narrower FOV, shorter SFM relaxation and repulsion range.
 - `distracted` - phone-walker: 2 m vision, 90 degree FOV, longer SFM relaxation. Robot shifts: `detection` -5, `fov` -8, `repulsion` -3, `reaction` -3. On an adult (180 degree FOV, std 10) the `fov` shift gives 100 degrees. The shipped `distracted.yaml` type already starts at 90 degrees, so it takes no `fov` shift, which would count the narrowing twice. It uses `detection` -0.75, `repulsion` -3 and `reaction` -3 instead.
@@ -371,5 +379,5 @@ For a `dynamic:` scenario entry, `ArenaHumanDynamicObstacle.sample_params` (in [
 `sidewalk_crossing` declares the need `robot_in_zone`, so a runtime that knows the crosswalk zone can send the stimulus `robot_in_zone` at 1 to fire the crossing when the robot enters it.
 
 - `robot` - fixed (non-distribution) values for a robot-driven agent: zero `min_turning_radius`, 360deg FOV, no `idle_gaze_rate`.
-- `wheelchair_manual` - manually propelled wheelchair user: `extends: adult`, `along_heading` kinematics on `hsfm` with `heading_source: total`, a 1.1 m capsule footprint, push-stroke speed modulation (two harmonics), seated pose with arm push strokes and the `human::mobility::wheelchair` asset. Every number in the file is a placeholder pending literature values (push cadence, stroke speed profile, footprint), not a measured profile.
+- `wheelchair_manual` - manually propelled wheelchair user: `extends: adult`, `along_heading` kinematics on `hsfm` with `heading_source: total`, a 1.1 m capsule footprint, 1.04 m/s comfortable speed and 1.0 m/s² braking, push-stroke speed modulation (two harmonics), seated pose with arm push strokes and the `human::mobility::wheelchair` asset. No locomotion-level stall recovery: a stalled wheelchair plans anew (`global_planner/README.md`, Stalls). The speeds are measured (`SOURCES.md`); push cadence, stroke speed profile and footprint are estimates, not a measured profile.
 - `adult_limp_right` - adult with a right-leg limp: `extends: adult`, uneven cycle timing (`phase_warp.split`), one speed dip and one lateral lurch per cycle, and an asymmetric walk pose (stiff right knee, shortened right hip swing, trunk lean). Every number in the file is a placeholder pending a fitted profile.

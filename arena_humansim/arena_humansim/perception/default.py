@@ -9,6 +9,7 @@ from . import Perception
 
 if TYPE_CHECKING:
     from arena_humansim.core.agents import BaseAgent
+    from arena_humansim.core.agents.types import SampledPerception
     from arena_humansim.core.pool import AgentPool
     from arena_humansim.occlusion import Occluder
     from arena_humansim.utils.types import AgentState, BeliefState, WorldState
@@ -137,6 +138,13 @@ class DefaultPerception(Perception):
                         outside_fov = needs_fov_check & (dot < pair_dists[surviving] * cos_half)
                         mask[sr_r[outside_fov], sr_c[outside_fov]] = False
 
+        rows = _cane_rows(pool, n)
+        if len(rows) > 0:
+            c_row = np.repeat(rows, n)
+            c_col = np.tile(np.arange(n), len(rows))
+            hit = _cane_pairs(pool, positions, c_row, c_col, n, self._occluder)
+            mask[c_row[hit], c_col[hit]] = True
+
         row, col = np.where(mask)
         if len(row) == 0:
             pool.set_neighbor_csr(
@@ -156,6 +164,11 @@ class DefaultPerception(Perception):
         self._shared_tree = tree
 
         max_range = float(max(pool.vision_range[:n].max(), pool.proximity_sense[:n].max()))
+        cane_rows = _cane_rows(pool, n)
+        if len(cane_rows) > 0:
+            # Farthest anyone is touched: the cane's far corner plus the largest disc.
+            touched = float(np.hypot(pool.cane_reach[cane_rows], 0.5 * pool.cane_width[cane_rows]).max() + pool.agent_radius[:n].max())
+            max_range = max(max_range, touched)
         sdm = tree.sparse_distance_matrix(tree, max_range, output_type="coo_matrix")
 
         row = sdm.row
@@ -230,6 +243,12 @@ class DefaultPerception(Perception):
                     outside = needs_fov_check & (dx * np.cos(heading) + dy * np.sin(heading) < p_dist[surviving] * cos_half)
                     keep[s_idx[outside]] = False
 
+        if len(cane_rows) > 0:
+            is_cane = np.zeros(n, dtype=np.bool_)
+            is_cane[cane_rows] = True
+            cand = np.flatnonzero(is_cane[row])
+            keep[cand[_cane_pairs(pool, positions, row[cand], col[cand], n, self._occluder)]] = True
+
         row = row[keep]
         col = col[keep]
 
@@ -273,7 +292,7 @@ class DefaultPerception(Perception):
         robot_prox = min(proximity_sense, robot_range)
         robot_fov = min(360.0, max(0.0, vision_fov + perception.robot_fov_offset))
 
-        query_radius = max(vision_range, proximity_sense)
+        query_radius = max(vision_range, proximity_sense, float(np.hypot(perception.cane_reach, 0.5 * perception.cane_width)))
         neighbor_indices = self._shared_tree.query_ball_point([ox, oy], query_radius)
 
         candidates: list[int] = []
@@ -290,6 +309,9 @@ class DefaultPerception(Perception):
 
             nx, ny = self._shared_positions[idx]
             d = float(np.hypot(nx - ox, ny - oy))
+            if _cane_hit(perception, nx - ox, ny - oy, heading):
+                candidates.append(idx)
+                continue
             within_prox = d <= eff_prox
             if not within_prox:
                 if d > eff_range:
@@ -336,3 +358,40 @@ def _clear_unordered(occluder: Occluder, positions: np.ndarray, row: np.ndarray,
     hi = np.maximum(row, col).astype(np.int64)
     keys, inverse = np.unique(lo * n + hi, return_inverse=True)
     return occluder.clear(positions[keys // n], positions[keys % n])[inverse]
+
+
+def _cane_rows(pool: AgentPool, n: int) -> np.ndarray:
+    """Pool rows of the people that sense by cane touch, besides sight."""
+    return np.flatnonzero((pool.cane_reach[:n] > 0.0) & (pool.kind[:n] != KIND_ROBOT))
+
+
+def _cane_pairs(pool: AgentPool, positions: np.ndarray, row: np.ndarray, col: np.ndarray, n: int, occluder: Occluder | None) -> np.ndarray:
+    """Keep mask over candidate (row, col) pairs: whether row touches col with the cane (a disc reaching into the rectangle
+    cane_reach ahead by cane_width across). Walls block it for people with vision_occlusion; robot_blind people sense no robot."""
+    dx = positions[col, 0] - positions[row, 0]
+    dy = positions[col, 1] - positions[row, 1]
+    is_robot = pool.kind[col] == KIND_ROBOT
+    cos_h = np.cos(pool.theta[row])
+    sin_h = np.sin(pool.theta[row])
+    ahead = dx * cos_h + dy * sin_h
+    across = np.abs(dy * cos_h - dx * sin_h)
+    reach = pool.cane_reach[row]
+    gap_x = np.maximum(np.maximum(-ahead, ahead - reach), 0.0)
+    gap_y = np.maximum(across - 0.5 * pool.cane_width[row], 0.0)
+    radius = pool.agent_radius[col]
+    sensed = (reach > 0.0) & (gap_x * gap_x + gap_y * gap_y <= radius * radius)
+    sensed &= (row != col) & ~(pool.robot_blind[row] & is_robot)
+    if occluder is not None:
+        los = np.flatnonzero(sensed & pool.vision_occlusion[row])
+        if len(los) > 0:
+            sensed[los[~_clear_unordered(occluder, positions, row[los], col[los], n)]] = False
+    return sensed
+
+
+def _cane_hit(perception: SampledPerception, dx: float, dy: float, heading: float) -> bool:
+    """Single-observer form of _cane_pairs for the per-agent fallback path: targets are points."""
+    if perception.cane_reach <= 0.0:
+        return False
+    ahead = dx * np.cos(heading) + dy * np.sin(heading)
+    across = abs(dy * np.cos(heading) - dx * np.sin(heading))
+    return 0.0 <= ahead <= perception.cane_reach and across <= 0.5 * perception.cane_width

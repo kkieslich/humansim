@@ -463,7 +463,7 @@ def _orca_kernel(
                 if kind[j] == 1 and kind[i] != 1:
                     if robot_range[i] <= 0.0:
                         continue
-                    if robot_range[i] < vision_range[i]:
+                    if robot_range[i] != vision_range[i]:
                         dx = pos[j, 0] - x
                         dy = pos[j, 1] - y
                         if dx * dx + dy * dy > robot_range[i] * robot_range[i]:
@@ -535,10 +535,15 @@ class ORCAPlanner(LocalPlanner):
         idx = np.ascontiguousarray(idx.reshape(n, k), dtype=np.int64)
         out = np.empty((n, 2), dtype=np.float64)
         grid = self._grid
+        vision = pool.vision_range[:n]
+        sight = np.minimum(vision, np.maximum(0.0, vision + pool.robot_range_offset[:n]))
+        # robot_range == vision_range means no cut: full sight keeps robots out to neighbor_dist, as for people. Shortened or
+        # no sight cuts at the farther of sight and cane reach.
+        cut = (sight < vision) | (vision <= 0.0)
         robot_range = np.where(
-            pool.robot_blind[:n],
+            pool.robot_blind[:n] | ~pool.robot_yields[:n],
             0.0,
-            np.minimum(pool.vision_range[:n], np.maximum(0.0, pool.vision_range[:n] + pool.robot_range_offset[:n])),
+            np.where(cut, np.maximum(sight, pool.cane_reach[:n]), vision),
         )
         _orca_kernel(
             pos,

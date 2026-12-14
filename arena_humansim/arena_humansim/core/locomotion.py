@@ -269,7 +269,7 @@ class LocomotionExtension(PoolAware):
         theta = pool.theta[rows]
         vel = pool.vel[rows]
         along = self.kinematics[rows] == 1
-        turning = along & ~provides_heading[rows]
+        turning = along & ~provides_heading[rows] & ~pool.robot_halted[rows]  # held still for a robot, it keeps facing its way, not the drift walls and people push it at
         if turning.any():
             t_rows = rows[turning]
             v = pool.vel[t_rows]

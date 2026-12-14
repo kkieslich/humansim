@@ -1563,6 +1563,7 @@ class AgentManager(TimeNode):
         self._pool.robot_repulsion_gain[idx] = perception.robot_repulsion_gain
         self._pool.robot_reaction_gain[idx] = perception.robot_reaction_gain
         self._pool.robot_blind[idx] = perception.robot_blind
+        self._pool.robot_yields[idx] = perception.robot_yields
 
     def _lookup_agent_name(self, name: str, kind: int | None = None) -> int | None:
         """Exact name, else the unique agent whose name ends in ``/name``, optionally restricted to one AgentState kind."""
@@ -3012,7 +3013,7 @@ class AgentManager(TimeNode):
     def _update_animation_states(self) -> None:
         pool = self._pool
         n = pool.n
-        pool.animation_state[:n] = locomotion_states(pool.vel[:n], pool.has_goal[:n], pool.desired_vel[:n])
+        pool.animation_state[:n] = locomotion_states(pool.vel[:n], pool.has_goal[:n], pool.desired_vel[:n], pool.robot_halted[:n])
         pool.animation_state[:n][self._zones.standing(pool)] = AnimationType.IDLE
 
     def _mark_roster_dirty(self) -> None:

@@ -34,6 +34,23 @@ _DEFAULT_CLASS_GAINS: dict[tuple[str, str], tuple[float, float]] = {
     ("wheelchair", "robot"): (1.5, 1.3),
 }
 
+# robot_response "halt" (assumed, not measured): a walker waits for a moving robot in its path, walks at HALT_SLOW_FACTOR
+# of its speed while a moving robot is near but out of its path, and steers around a robot that stands still like any obstacle.
+HALT_SLOW_FACTOR = 0.5
+HALT_PATH_MARGIN = 0.3  # m beyond the two radii: a robot ahead closer than this to the walker's line is in its path
+HALT_MOVING_SPEED = 0.05  # m/s: a slower robot is not waited for, it may never move off
+
+
+def _halt_response(diff: np.ndarray, heading: np.ndarray, clearance: np.ndarray, robot_speed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For a halting walker and each robot it perceives (diff = walker - robot): whether the robot is waited for (it moves),
+    and the share of the desired speed kept for it: 0 while it is in the walker's path ahead, HALT_SLOW_FACTOR otherwise."""
+    cos_h, sin_h = np.cos(heading), np.sin(heading)
+    along = -(diff[:, 0] * cos_h + diff[:, 1] * sin_h)
+    lateral = np.abs(diff[:, 1] * cos_h - diff[:, 0] * sin_h)
+    in_path = (along > 0.0) & (lateral < clearance + HALT_PATH_MARGIN)
+    return robot_speed > HALT_MOVING_SPEED, np.where(in_path, 0.0, HALT_SLOW_FACTOR)
+
+
 _WALL_CUTOFF_RANGES = 28.0
 #: neighbours whose body surface is farther than this from one's own get no occlusion test (their push is below
 #: 2.1 * exp(-2 / 0.3) ~ 0.003 m/s^2 at the default range)
@@ -454,10 +471,7 @@ class SFMPlanner(LocalPlanner):
         dist_goal_safe = np.maximum(dist_goal, _EPS)
         e_goal = d_goal / dist_goal_safe
 
-        f_att = (desired_v[:, None] * e_goal - vel) / relax[:, None]
-        at_goal = (dist_goal[:, 0] < _EPS) | ~has_goal
-        f_att[at_goal] = 0.0
-
+        speed_scale = np.ones(n, dtype=np.float64)
         f_rep = np.zeros((n, 2), dtype=np.float64)
         indptr = pool.neighbor_indptr
         indices = pool.neighbor_indices
@@ -495,6 +509,13 @@ class SFMPlanner(LocalPlanner):
                 robot_pairs = pair_obs[nbr_is_robot]
                 eff_strength[nbr_is_robot] *= pool.robot_repulsion_gain[robot_pairs]
                 eff_range[nbr_is_robot] *= pool.robot_reaction_gain[robot_pairs]
+                halting = np.flatnonzero(nbr_is_robot & pool.robot_halt[pair_obs])
+                if halting.size > 0:
+                    obs = pair_obs[halting]
+                    robot_speed = np.hypot(pool.vel[pair_nbr[halting], 0], pool.vel[pair_nbr[halting], 1])
+                    waits, scale = _halt_response(diff[halting], pool.theta[obs], r_ij[halting], robot_speed)
+                    eff_strength[halting[waits]] = 0.0  # no steering around a robot it waits for
+                    np.minimum.at(speed_scale, obs[waits], scale[waits])
             eff_range = np.maximum(eff_range, 1e-4)
             magnitudes = eff_strength * np.exp((r_ij - dists) / eff_range)
             if self.occlusion:
@@ -526,6 +547,11 @@ class SFMPlanner(LocalPlanner):
                 side = np.column_stack([e_i[:, 1], -e_i[:, 0]])
                 pair_forces = pair_forces + (magnitudes * bias * oncoming)[:, None] * side
             np.add.at(f_rep, pair_obs, pair_forces)
+
+        pool.robot_halted[:n] = has_goal & (speed_scale == 0.0)
+        f_att = ((desired_v * speed_scale)[:, None] * e_goal - vel) / relax[:, None]
+        at_goal = (dist_goal[:, 0] < _EPS) | ~has_goal
+        f_att[at_goal] = 0.0
 
         f_wall = self._compute_wall_forces_vectorized(pos, radii, pool.theta[:n], pool.axial_offset[:n])
 
@@ -607,9 +633,7 @@ class SFMPlanner(LocalPlanner):
         e_goal_x = dx_goal / dist_goal
         e_goal_y = dy_goal / dist_goal
 
-        f_att_x = (params.desired_velocity * e_goal_x - cur_vx) / lp["relaxation_time"]
-        f_att_y = (params.desired_velocity * e_goal_y - cur_vy) / lp["relaxation_time"]
-
+        speed_scale = 1.0
         f_rep_x = 0.0
         f_rep_y = 0.0
         if belief is not None:
@@ -645,6 +669,13 @@ class SFMPlanner(LocalPlanner):
                     eff_r = eff_r.copy()
                     eff_s[is_robot_nbr] *= rep_gain
                     eff_r[is_robot_nbr] *= react_gain
+                    if agent.params.perception.robot_halt:
+                        robots = np.flatnonzero(is_robot_nbr)
+                        robot_speed = np.array([math.hypot(*neighbors[k].velocity) for k in robots])
+                        heading = np.full(robots.size, agent.state.pose.theta)
+                        waits, scale = _halt_response(diff[robots], heading, np.full(robots.size, r_ij), robot_speed)
+                        eff_s[robots[waits]] = 0.0  # no steering around a robot it waits for
+                        speed_scale = float(scale[waits].min(initial=1.0))
                 eff_r = np.maximum(eff_r, 1e-4)
                 magnitudes = eff_s * np.exp((r_ij - dists) / eff_r)
 
@@ -655,6 +686,9 @@ class SFMPlanner(LocalPlanner):
                 forces = magnitudes[:, np.newaxis] * normals
                 f_rep_x = float(forces[:, 0].sum())
                 f_rep_y = float(forces[:, 1].sum())
+
+        f_att_x = (params.desired_velocity * speed_scale * e_goal_x - cur_vx) / lp["relaxation_time"]
+        f_att_y = (params.desired_velocity * speed_scale * e_goal_y - cur_vy) / lp["relaxation_time"]
 
         f_wall_x = 0.0
         f_wall_y = 0.0
