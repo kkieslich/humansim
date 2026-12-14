@@ -183,7 +183,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
     def __init__(self, replan_distance: float = 1.0) -> None:
         self._replan_distance = replan_distance
         #: the pool the agent manager attached: whom the local planner held still for a robot (`_halted_for_robot`)
-        self._pool: AgentPool | None = None
+        self._agent_pool: AgentPool | None = None
         self._path_cache: dict[int, tuple[tuple[float, float], list[Pose2D], np.ndarray, int]] = {}
         self._cached_results: dict[int, Pose2D] = {}
         self._wall_segments: list[Segment] = []
@@ -438,15 +438,16 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         return False
 
     def attach(self, pool: AgentPool) -> None:
-        self._pool = pool
+        self._agent_pool = pool
 
     def _halted_for_robot(self, agent_id: int) -> bool:
         """Whether the local planner holds the agent still for a robot in its path (`AgentPool.robot_halted`, set on the
         last tick, e.g. a long-cane user with `robot_response: halt`): it waits for the robot to pass, it has not stalled."""
-        if self._pool is None:
+        pool = self._agent_pool
+        if pool is None:
             return False
         try:
-            return bool(self._pool.robot_halted[self._pool.idx(agent_id)])
+            return bool(pool.robot_halted[pool.idx(agent_id)])
         except KeyError:
             return False
 
@@ -517,13 +518,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             entry = self._progress.get(aid)
             odometer = math.nan if entry is None else entry[2]
             anchor = self._waited.get(aid)
-            if anchor is None or math.isnan(odometer) != math.isnan(anchor[2]):
-                moved = math.inf
-            elif math.isnan(odometer):
-                moved = math.hypot(pos.x - anchor[0], pos.y - anchor[1])
-            else:
-                moved = odometer - anchor[2] if odometer >= anchor[2] else math.inf  # the progress started afresh
-            if moved > STALL_M:
+            if anchor is None or self._moved_on(anchor, pos, odometer) > STALL_M:
                 self._waited[aid] = (pos.x, pos.y, odometer, self._tick)
                 continue
             if not still or self._tick - anchor[3] < window:
@@ -532,6 +527,17 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             for rid, (x, y, r) in still.items():
                 if math.hypot(pos.x - x, pos.y - y) - r - radius <= BLOCK_NEAR:
                     self._blockers.setdefault(aid, {})[rid] = (x, y, r)
+
+    @staticmethod
+    def _moved_on(anchor: tuple[float, float, float, float], pos: Pose2D, odometer: float) -> float:
+        """How far a walker got since `anchor` (x, y, route odometer, tick): along its route by the odometer, without one
+        by its displacement; infinite where one of the two has an odometer and the other not, or the odometer started
+        afresh (`_stalled`), so the walker counts from here."""
+        if math.isnan(odometer) != math.isnan(anchor[2]):
+            return math.inf
+        if math.isnan(odometer):
+            return math.hypot(pos.x - anchor[0], pos.y - anchor[1])
+        return odometer - anchor[2] if odometer >= anchor[2] else math.inf
 
     def _sees_legs(self, agent_ids: list[int], starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
         """Whether each agent's straight leg from its start to its end is clear (`_sees`, the same walls for all)."""
