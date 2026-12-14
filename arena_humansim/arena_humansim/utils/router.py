@@ -674,6 +674,8 @@ def _warm() -> None:
     _weigh_serial(data, one, one, pe, np.ones(2), one, np.empty(1))
     # one passage over two crossing points, the second on the wrong side and moved to, with one wall near it
     _narrow_ends(one, np.ones(1, np.bool_), one, one + 2, one, np.array([0.0, 1.0]), np.zeros(2), np.ones((2, 2)), 0.5, np.zeros((1, 2)), np.ones((1, 2)), 0.0, 0.0, 1.0, 0, 0, 1, one, one, one + 1, one)
+    # one step past one wall, as a fallback router measures its steps (`Router` `fits`)
+    _within_lengths(np.zeros((1, 2)), np.ones((1, 2)), 0.5, np.zeros((1, 2)), np.array([[1.0, 0.0]]), 0.0, 0.0, 1.0, 0, 0, 1, np.zeros(1, np.int64), np.zeros(1, np.int64), np.ones(1, np.int64), np.zeros(1, np.int64), np.empty(1))
 
 
 class Router:
