@@ -104,6 +104,29 @@ def test_a_walker_held_still_for_a_robot_waits_without_stalling_and_counts_afres
     assert _stall_calls(planner, agent, cmds, [(3.0, 1.0)] * 20) == 8
 
 
+def test_a_walker_a_standing_robot_slides_sideways_is_blocked_by_it(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]]) -> None:
+    """A walker on its way along y = 1 meets a robot standing on its line, whose push slides it sideways 0.08 m a call: it
+    moves on, more than `STALL_M` in `BLOCK_WAIT_S` (2 s, 8 calls), but not along its route, so it is blocked by the robot
+    as one that stands, and gets the way round it that brings it back onto its route (`_reroute`). One that walks on along
+    its route past the robot is not."""
+    from arena_humansim.global_planner import BLOCK_WAIT_S, ROBOT_STILL_S
+
+    cmds = commands_factory(agent_ids=[1], target=(18.0, 1.0))
+    robot = {424242: (6.0, 1.0, 0.3)}
+    for slide, along, blocked in ((0.08, 0.0, True), (0.0, 0.2, False)):
+        planner = _planner()
+        agent = agent_factory(agent_id=1, x=1.0, y=1.0)
+        for _ in range(round(ROBOT_STILL_S / 0.25) + 1):
+            planner.set_robots(robot)
+            planner.compute([agent], cmds)
+        start = (5.3 - along * 4, 1.0)
+        for k in range(round(BLOCK_WAIT_S / 0.25) + 2):
+            agent.state.pose = Pose2D(x=start[0] + along * k, y=start[1] + slide * k)
+            planner.set_robots(robot)
+            planner.compute([agent], cmds)
+        assert (1 in planner.blockers()) is blocked
+
+
 def test_a_walker_whose_target_moves_stalls_as_any_other(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]]) -> None:
     """A follower's target moves every call: a target change is no reset, so a follower that makes no progress stalls."""
     planner = _planner()

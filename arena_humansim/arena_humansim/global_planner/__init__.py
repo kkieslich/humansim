@@ -47,8 +47,8 @@ ARRIVE_M = 0.3
 #: A robot that moves less than `ROBOT_STILL_M` [m] in `ROBOT_STILL_S` [s] stands still (parked, docked, waiting, jammed):
 #: a walker it blocks may plan round it. A moving robot is never on a walker's map; local forces handle it.
 ROBOT_STILL_S, ROBOT_STILL_M = 3.0, 0.15
-#: A walker blocked by a robot that stands still: its body within `BLOCK_NEAR` [m] of the robot's body, and it moved less
-#: than `STALL_M` in the last `BLOCK_WAIT_S` [s] (it waited that long before it goes round)
+#: A walker blocked by a robot that stands still: its body within `BLOCK_NEAR` [m] of the robot's body, and it advanced
+#: less than `STALL_M` along its route in the last `BLOCK_WAIT_S` [s] (it waited that long before it goes round)
 BLOCK_NEAR, BLOCK_WAIT_S = 0.6, 2.0
 
 Robots = dict[int, tuple[float, float, float]]
@@ -207,7 +207,8 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         self._robots: Robots = {}
         self._robot_since: dict[int, tuple[float, float, int]] = {}
         self._blockers: dict[int, Robots] = {}
-        self._waited: dict[int, tuple[float, float, int]] = {}
+        #: per walker where it was, its route odometer then (`_progress`, nan without one) and the tick, since it last moved on
+        self._waited: dict[int, tuple[float, float, float, int]] = {}
         #: the legs with no route of the last `compute` (walker, its target rounded to mm, where it stood), and per walker
         #: the target it was last warned about (one warning per walker and target)
         self._unroutable: list[tuple[int, tuple[float, float], tuple[float, float]]] = []
@@ -487,9 +488,12 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
 
     def _note_blockers(self, agents: list[BaseAgent], positions: dict[int, Pose2D]) -> None:
         """Track which robots stand still and which walkers they block. A walker is blocked by a robot standing still for
-        `ROBOT_STILL_S` where its body is within `BLOCK_NEAR` of the robot's body and it moved less than `STALL_M` in the
-        last `BLOCK_WAIT_S`: from then on its routes go round that robot (`_reroute`) until the robot moves again. Runs at
-        the start of each `compute`, before its tick is counted."""
+        `ROBOT_STILL_S` where its body is within `BLOCK_NEAR` of the robot's body and it advanced less than `STALL_M` along
+        its route in the last `BLOCK_WAIT_S` (the progress `_stalled` keeps; without it, its displacement): from then on its
+        routes go round that robot (`_reroute`) until the robot moves again. A walker the robot's push slides sideways round
+        it makes no progress along its route either: it is blocked as one that stands, and so goes round on the arc that
+        brings it back onto its route behind the robot, not on the diagonal to its next waypoint the push left it on. Runs
+        at the start of each `compute`, before its tick is counted."""
         for rid, (x, y, _) in self._robots.items():
             anchor = self._robot_since.get(rid)
             if anchor is None or math.hypot(x - anchor[0], y - anchor[1]) > ROBOT_STILL_M:
@@ -510,11 +514,19 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             pos = positions.get(aid)
             if pos is None:
                 continue
+            entry = self._progress.get(aid)
+            odometer = math.nan if entry is None else entry[2]
             anchor = self._waited.get(aid)
-            if anchor is None or math.hypot(pos.x - anchor[0], pos.y - anchor[1]) > STALL_M:
-                self._waited[aid] = (pos.x, pos.y, self._tick)
+            if anchor is None or math.isnan(odometer) != math.isnan(anchor[2]):
+                moved = math.inf
+            elif math.isnan(odometer):
+                moved = math.hypot(pos.x - anchor[0], pos.y - anchor[1])
+            else:
+                moved = odometer - anchor[2] if odometer >= anchor[2] else math.inf  # the progress started afresh
+            if moved > STALL_M:
+                self._waited[aid] = (pos.x, pos.y, odometer, self._tick)
                 continue
-            if not still or self._tick - anchor[2] < window:
+            if not still or self._tick - anchor[3] < window:
                 continue
             radius = self._radius_of(aid)
             for rid, (x, y, r) in still.items():
