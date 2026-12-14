@@ -61,6 +61,8 @@ def _observe(planner: NavMeshPlanner, agent_factory: Callable[..., BaseAgent], *
     adults = [_walker(agent_factory, 200 + k, float(x), 0.2, chair=False, speed=adult_speed) for k, x in enumerate(xs)]
     for _ in range(4):
         planner.compute(chairs + adults, _go(chairs + adults, (12.0, 0.0)))
+        for agent in chairs + adults:
+            agent.state.pose.x += agent.state.velocity[0] * DT
 
 
 def _route_y(planner: NavMeshPlanner, agent_factory: Callable[..., BaseAgent], *, chair: bool) -> float:
@@ -101,9 +103,10 @@ def test_a_way_no_walker_of_the_class_walked_keeps_the_crowds_density_price(agen
 def test_a_planner_that_forgot_its_crowd_forgets_the_paces(agent_factory: Callable[..., BaseAgent]) -> None:
     planner = _planner()
     _observe(planner, agent_factory, chair_speed=0.2, adult_speed=1.0)
-    assert planner._paces.wanted and planner._twins
+    _route_y(planner, agent_factory, chair=True)
+    assert planner._paces.wanted and planner._twins and planner._walked
     planner.forget_agents()
-    assert not planner._paces.wanted and not planner._paces.kept and not planner._twins
+    assert not planner._paces.wanted and not planner._paces.kept and not planner._twins and not planner._walked
     assert abs(_route_y(planner, agent_factory, chair=True)) < HALF
 
 
@@ -116,3 +119,21 @@ def test_the_same_crowd_gives_the_same_paces_and_routes(agent_factory: Callable[
     (w0, k0, y0), (w1, k1, y1) = runs
     assert w0.keys() == w1.keys() and all(np.array_equal(w0[c], w1[c]) and np.array_equal(k0[c], k1[c]) for c in w0)
     assert y0 == y1
+
+
+def test_a_pace_is_the_distance_made_good_since_the_last_update_not_the_speed_at_its_instant(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A wheelchair caught standing at an update, after it covered the interval at its own speed, walked at that speed;
+    one new to the crowd adds nothing at its first update, where it has not yet been seen walking."""
+    planner = _planner()
+    chair = _walker(agent_factory, 1, -2.0, 0.0, chair=True, speed=0.0)
+    klass = (planner.clearance_for(0.325), True)
+    planner.compute([chair], _go([chair], (12.0, 0.0)))
+    assert klass not in planner._paces.wanted
+    chair.state.pose.x += 1.0 * DT
+    planner.compute([chair], _go([chair], (12.0, 0.0)))
+    wanted, kept = planner._paces.wanted[klass], planner._paces.kept[klass]
+    assert np.allclose(kept[wanted > 0.0], wanted[wanted > 0.0])
+    # walking to another target since: a new trip, the interval is not its pace
+    chair.state.pose.x += 0.1 * DT
+    planner.compute([chair], _go([chair], (-12.0, 0.0)))
+    assert np.allclose(planner._paces.kept[klass], kept) and np.allclose(planner._paces.wanted[klass], wanted)

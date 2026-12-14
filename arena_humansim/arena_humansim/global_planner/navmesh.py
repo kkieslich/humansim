@@ -224,8 +224,9 @@ class NoGo:
 class Paces:
     """How fast the walkers of each body class (`NavMeshPlanner._pace_class`: planning clearance, and whether it can
     step aside) moved where they walked on one mesh, since the crowd began: per class and mesh edge the sum of the speeds
-    they wanted (their `desired_velocity`) and the sum of the speeds they kept, over the congestion updates that found
-    them walking (`NAVIGATE`) in a triangle the edge bounds. Their ratio is how much longer than at free flow that
+    they wanted (their `desired_velocity`) and the sum of the speeds they made good over the congestion interval before
+    (`NavMeshPlanner._note_paces`), over the congestion updates that found them walking (`NAVIGATE`) in a triangle the
+    edge bounds. Their ratio is how much longer than at free flow that
     class takes there (`NavMeshPlanner._class_slowdown`): in a 1.07 m aisle between office chairs a wheelchair keeps
     0.6 of its speed where an adult keeps nearly all of it, which the density of the crowd does not show."""
 
@@ -506,6 +507,8 @@ class NavMeshPlanner(GlobalPlanner):
         #: (`_pace_class`) the router's twin that weighs its steps by that class's paces (`_paced_router`)
         self._paces = Paces()
         self._twins: dict[tuple[int, tuple[float, bool]], tuple[Router, Router, frozenset[str]]] = {}
+        #: per walker walking at the last congestion update: where it was and the target it walked to (`_note_paces`)
+        self._walked: dict[int, tuple[float, float, float, float]] = {}
         #: per blocked walker: the route `_reroute` last saw or made for it with the robots it goes round, and the side it
         #: goes round each robot by (+1 counter-clockwise, -1 clockwise); routers that also keep off robots standing still
         self._rounded: dict[int, tuple[list[Pose2D], tuple]] = {}
@@ -2180,20 +2183,35 @@ class NavMeshPlanner(GlobalPlanner):
         """Add the walkers walking now to the paces of their body class on the main mesh and on every walled-off one
         (`Paces`), then weigh the twins of the routers by them (`_pace_twins`). Walking: told to `NAVIGATE`, and not yet at
         its target as the behaviour tree counts it (`DISTANCE_TOLERANCE`): one standing at a desk or a queue's slot it
-        walked to is not slow there."""
+        walked to is not slow there.
+
+        A walker's pace is the speed it made good since the last update, the distance from where it was then over the
+        update's interval, counted where it is now, and only if it was then walking to the same target: its speed at the
+        update's instant made one that stopped for a moment (a turn, another in its way) count as standing for the whole
+        interval, and a single such sample priced a door way at `CONGESTION_CAP` for the rest of the run (office_1, seed
+        304: one wheelchair stood 3.4 s at the south door, and the next wheelchair from the south-west desks went by the aisle)."""
         assert self._mesh is not None
-        walking = []
+        walking: dict[int, tuple[float, float, float, float]] = {}
+        noted = []
         for agent in agents:
-            cmd = high_level_commands.get(agent.state.agent_id)
+            aid = agent.state.agent_id
+            cmd = high_level_commands.get(aid)
             if getattr(agent, "params", None) is None or cmd is None or cmd.type != CommandType.NAVIGATE:
                 continue
-            if math.hypot(agent.state.pose.x - cmd.target_pose.x, agent.state.pose.y - cmd.target_pose.y) >= DISTANCE_TOLERANCE:
-                walking.append(agent)
-        if walking:
-            xy = np.array([(a.state.pose.x, a.state.pose.y) for a in walking], dtype=np.float64)
-            classes = [self._pace_class(a) for a in walking]
-            wanted = np.array([float(a.params.desired_velocity) for a in walking], dtype=np.float64)
-            kept = np.array([math.hypot(*a.state.velocity) for a in walking], dtype=np.float64)
+            x, y, tx, ty = agent.state.pose.x, agent.state.pose.y, cmd.target_pose.x, cmd.target_pose.y
+            if math.hypot(x - tx, y - ty) < DISTANCE_TOLERANCE:
+                continue
+            walking[aid] = (x, y, tx, ty)
+            was = self._walked.get(aid)
+            if was is not None and was[2:] == (tx, ty):
+                noted.append((agent, math.hypot(x - was[0], y - was[1])))
+        self._walked = walking
+        if noted:
+            interval = self._dt * max(1, round(self._congestion_interval / self._dt))
+            xy = np.array([(a.state.pose.x, a.state.pose.y) for a, _ in noted], dtype=np.float64)
+            classes = [self._pace_class(a) for a, _ in noted]
+            wanted = np.array([float(a.params.desired_velocity) for a, _ in noted], dtype=np.float64)
+            kept = np.array([moved / interval for _, moved in noted], dtype=np.float64)
             self._paces.note(self._mesh, xy, classes, wanted, kept)
             for nogo in self._nogo.values():
                 nogo.paces.note(nogo.mesh, xy, classes, wanted, kept)
@@ -2260,6 +2278,7 @@ class NavMeshPlanner(GlobalPlanner):
             nogo.paces = Paces()
         self._paces = Paces()
         self._twins.clear()
+        self._walked.clear()
         self._congestion_tick = 0
         self._congestion_updated = False
         # what is kept per walker
