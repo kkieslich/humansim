@@ -492,6 +492,8 @@ def _has_extent(shape: Shape) -> bool:
     if shape.type == ShapeType.CIRCLE:
         return shape.radius > 0
     return len(shape.vertices) >= 3
+
+
 @functools.lru_cache(maxsize=256)
 def _area_table(coords: tuple[tuple[float, float], ...]) -> tuple[tuple[tuple[Pose2D, Pose2D, Pose2D], ...], tuple[float, ...], float]:
     """The polygon's triangles, their running area sums and the total area."""
