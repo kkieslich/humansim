@@ -28,6 +28,21 @@ def test_a_capsule_pushed_back_keeps_facing_its_goal(pool_empty: Callable[..., A
     assert target[0] == pytest.approx(math.pi / 4)
 
 
+@pytest.mark.parametrize(("push", "turn"), [(math.pi, 0.5 * math.pi), (0.75 * math.pi, 0.5 * math.pi), (-0.6 * math.pi, -0.5 * math.pi)])
+def test_a_capsule_that_only_moves_along_its_heading_turns_square_to_its_goal_on_the_side_the_push_leaves(pool_empty: Callable[..., AgentPool], agent_factory: Callable[..., BaseAgent], push: float, turn: float) -> None:
+    """Facing its goal, a frame or rollator user pushed back by a parked robot could only stand there: it turns to the
+    side the push leaves it (straight back: left), square to the bearing at most, never round to face the push."""
+    pool = _pool(pool_empty, agent_factory, 0.225, (5.0, 5.0))
+    target = body_heading_target(pool, np.arange(1), np.array([push + math.pi / 4]), steers=True)
+    assert target[0] == pytest.approx(math.pi / 4 + turn)
+
+
+@pytest.mark.parametrize("vel", [0.0, 0.4 * math.pi, -0.45 * math.pi])
+def test_a_capsule_that_steers_and_moves_towards_its_goal_side_follows_its_velocity(pool_empty: Callable[..., AgentPool], agent_factory: Callable[..., BaseAgent], vel: float) -> None:
+    pool = _pool(pool_empty, agent_factory, 0.225, (5.0, 0.0))
+    assert body_heading_target(pool, np.arange(1), np.array([vel]), steers=True)[0] == pytest.approx(vel)
+
+
 @pytest.mark.parametrize("vel", [0.0, 0.4 * math.pi, -0.45 * math.pi])
 def test_a_capsule_moving_towards_its_goal_side_follows_its_velocity(pool_empty: Callable[..., AgentPool], agent_factory: Callable[..., BaseAgent], vel: float) -> None:
     pool = _pool(pool_empty, agent_factory, 0.225, (5.0, 0.0))
