@@ -398,11 +398,26 @@ def test_a_self_touching_ring_is_ear_clipped_to_its_area(ring: list[tuple[float,
     assert sum(abs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) / 2.0 for a, b, c in triangles) == pytest.approx(area)
 
 
-def test_a_convex_polygon_with_a_float32_edge_midpoint_keeps_the_fan() -> None:
+@pytest.mark.parametrize(
+    ("ring", "area"),
+    [
+        ([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.0, 4.0), (2.0, 2.0), (2.0, 4.0), (0.0, 4.0)], 16.0),
+        ([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0), (0.0, 2.0), (2.0, 2.0), (0.0, 2.0)], 16.0),
+    ],
+)
+def test_a_zero_width_slit_into_a_convex_polygon_adds_no_area(ring: list[tuple[float, float]], area: float) -> None:
     from arena_humansim.core.spawn_scheduler import _triangulate
 
-    angle = 0.37
-    ux, uy, vx, vy = math.cos(angle), math.sin(angle), -math.sin(angle), math.cos(angle)
+    triangles = _triangulate([Pose2D(x=x, y=y) for x, y in ring])
+    assert sum(abs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) / 2.0 for a, b, c in triangles) == pytest.approx(area)
+
+
+@pytest.mark.parametrize("offset", [(0.0, 0.0), (100.0, 50.0), (-750.0, 1200.0)])
+def test_a_convex_polygon_with_a_float32_edge_midpoint_keeps_the_fan(offset: tuple[float, float]) -> None:
+    from arena_humansim.core.spawn_scheduler import _triangulate
+
     corners = [(0.0, 0.0), (3.0, 0.0), (3.0, 1.0), (1.5, 1.0), (0.0, 1.0)]
-    ring = [Pose2D(x=float(np.float32(100.0 + a * ux + b * vx)), y=float(np.float32(50.0 + a * uy + b * vy))) for a, b in corners]
-    assert _triangulate(ring) == [(ring[0], ring[i], ring[i + 1]) for i in range(1, len(ring) - 1)]
+    for angle in np.linspace(0.0, 2.0 * math.pi, 200, endpoint=False):
+        ux, uy, vx, vy = math.cos(angle), math.sin(angle), -math.sin(angle), math.cos(angle)
+        ring = [Pose2D(x=float(np.float32(offset[0] + a * ux + b * vx)), y=float(np.float32(offset[1] + a * uy + b * vy))) for a, b in corners]
+        assert _triangulate(ring) == [(ring[0], ring[i], ring[i + 1]) for i in range(1, len(ring) - 1)], f"angle {angle}"

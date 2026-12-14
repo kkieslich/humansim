@@ -13,9 +13,14 @@ pytest.importorskip("rclpy")
 from arena_humansim.core.agent_manager import AgentManager
 from arena_humansim.utils.scenario import ScenarioConfig
 from arena_humansim.utils.types import AgentTemplate, Pose2D, RateKeyframe, Shape, ShapeType, SourceConfig, SourceType
+from arena_humansim_msgs.msg import AgentFrame as AgentFrameMsg
 from arena_humansim_msgs.srv import RemoveAgents, ResetSimulation, StartClock
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.parameter import Parameter
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
+
+from tests.integration._capture import settle, spin_until
 
 NS = 1_000_000_000
 DT_NS = 50_000_000
@@ -78,11 +83,93 @@ def test_a_held_clock_runs_no_tick_until_start_clock_and_then_ticks_from_its_epo
     assert mgr._tick_count == 0, "a plain reset holds the clock again"
 
 
-def test_without_start_on_request_the_first_clock_after_a_remove_all_is_the_epoch(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
+def test_without_start_on_request_the_epoch_is_the_first_dt_grid_time_at_or_after_the_first_clock(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
     mgr = _subsystem(manager_factory, minimal_scenario, "test_start_clock_off", start_on_request=False)
     _remove_all(mgr)
     mgr._subsystem_timer_callback(_clock(EPOCH_NS + 3_000_000))
-    assert (mgr._subsystem_epoch_ns, mgr._tick_count) == (EPOCH_NS + 3_000_000, 1)
+    assert mgr._tick_count == 0
+    mgr._subsystem_timer_callback(_clock(31 * NS + DT_NS))
+    assert (mgr._subsystem_epoch_ns, mgr._tick_count) == (31 * NS + DT_NS, 1)
+
+
+def test_without_start_on_request_a_clock_off_the_dt_grid_ticks_from_the_grid_time_after_its_first_stamp(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
+    mgr = _subsystem(manager_factory, minimal_scenario, "test_start_clock_off_grid", start_on_request=False)
+    _remove_all(mgr)
+    for k in range(1, 7):
+        mgr._subsystem_timer_callback(_clock(EPOCH_NS + k * 33_333_333))
+    assert (mgr._subsystem_epoch_ns, mgr._tick_count) == (31 * NS + DT_NS, 4)
+
+
+def test_start_on_request_at_launch_holds_the_first_clock(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
+    mgr = _subsystem(manager_factory, minimal_scenario, "test_start_clock_launch")
+    mgr._subsystem_timer_callback(_clock(EPOCH_NS - DT_NS))
+    assert mgr._tick_count == 0
+    assert _start(mgr, EPOCH_NS).success
+    mgr._subsystem_timer_callback(_clock(EPOCH_NS))
+    assert (mgr._subsystem_epoch_ns, mgr._tick_count) == (EPOCH_NS, 1)
+
+
+def test_turning_start_on_request_off_releases_a_held_clock(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
+    mgr = _subsystem(manager_factory, minimal_scenario, "test_start_clock_param_off")
+    _remove_all(mgr)
+    mgr._subsystem_timer_callback(_clock(EPOCH_NS))
+    assert mgr._tick_count == 0
+    assert mgr.set_parameters([Parameter("start_on_request", Parameter.Type.BOOL, False)])[0].successful
+    mgr._subsystem_timer_callback(_clock(31 * NS + 2 * DT_NS))
+    assert (mgr._subsystem_epoch_ns, mgr._tick_count) == (31 * NS + 2 * DT_NS, 1)
+
+
+def test_start_clock_refuses_when_no_clock_is_held(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
+    off = _subsystem(manager_factory, minimal_scenario, "test_start_clock_unheld_off", start_on_request=False)
+    _remove_all(off)
+    assert not _start(off, EPOCH_NS).success
+    off._subsystem_timer_callback(_clock(31 * NS + DT_NS))
+    assert off._subsystem_epoch_ns == 31 * NS + DT_NS
+    master = manager_factory(minimal_scenario, node_name="test_start_clock_unheld_master", extra_params=[Parameter("mode", Parameter.Type.STRING, "master"), Parameter("start_on_request", Parameter.Type.BOOL, True)])
+    _remove_all(master)
+    assert not _start(master, EPOCH_NS).success
+    held = _subsystem(manager_factory, minimal_scenario, "test_start_clock_unheld_twice")
+    _remove_all(held)
+    assert _start(held, EPOCH_NS).success
+    assert not _start(held, EPOCH_NS + 7 * DT_NS).success
+    held._subsystem_timer_callback(_clock(EPOCH_NS))
+    assert held._subsystem_epoch_ns == EPOCH_NS
+
+
+def test_start_clock_refuses_an_epoch_more_than_a_few_ticks_behind_the_clock(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
+    mgr = _subsystem(manager_factory, minimal_scenario, "test_start_clock_stale")
+    _remove_all(mgr)
+    mgr._subsystem_timer_callback(_clock(3600 * NS))
+    assert not _start(mgr, 0).success
+    assert not _start(mgr, 3600 * NS - 5 * DT_NS).success
+    assert mgr._clock_held
+    assert _start(mgr, 3600 * NS - 4 * DT_NS).success
+    mgr._subsystem_timer_callback(_clock(3600 * NS))
+    assert mgr._tick_count == 5
+
+
+def test_every_clock_before_the_first_tick_publishes_a_frame_stamped_with_it(manager_factory: Callable[..., AgentManager], minimal_scenario: ScenarioConfig) -> None:
+    mgr = _subsystem(manager_factory, minimal_scenario, "test_start_clock_unticked")
+    received: list[AgentFrameMsg] = []
+    mgr.create_subscription(AgentFrameMsg, "agent_states", received.append, QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE))
+    executor = SingleThreadedExecutor()
+    executor.add_node(mgr)
+    held = [EPOCH_NS - 9 * DT_NS, EPOCH_NS - 8 * DT_NS]
+    early = [EPOCH_NS - 2 * DT_NS, EPOCH_NS - 1]
+    try:
+        spin_until(executor, lambda: mgr.count_subscribers("agent_states") >= 1, timeout=20.0)
+        _remove_all(mgr)
+        for ns in held:
+            mgr._subsystem_timer_callback(_clock(ns))
+        assert _start(mgr, EPOCH_NS).success
+        for ns in early:
+            mgr._subsystem_timer_callback(_clock(ns))
+        spin_until(executor, lambda: len(received) >= len(held) + len(early), timeout=20.0)
+        settle(executor)
+    finally:
+        executor.remove_node(mgr)
+    assert mgr._tick_count == 0
+    assert [m.header.stamp.sec * NS + m.header.stamp.nanosec for m in received] == held + early
 
 
 def _released(mgr: AgentManager, before: list[int], after: list[int]) -> dict[int, dict[int, tuple[float, float]]]:
