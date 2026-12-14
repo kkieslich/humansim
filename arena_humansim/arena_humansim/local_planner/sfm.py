@@ -539,7 +539,16 @@ class SFMPlanner(LocalPlanner):
             pair_forces = magnitudes[:, None] * normals
             bias = self._side_bias[:n][pair_obs] * self.side
             if self.side != 0.0 and np.any(bias != 0.0):
-                # a neighbour ahead that walks towards one: a sideways push to one's preferred side
+                # a neighbour ahead that walks towards one: a sideways push to one's preferred side. Each of two who see
+                # each other steps aside by its share; a long-cane user (no sight: it senses others by its cane alone)
+                # that does not sense this walker keeps its line and takes no share, so this walker, who sees it, steps
+                # aside for both. The push of the bodies stays as it is.
+                blind_nbr = (pool.vision_range[pair_nbr] <= 0.0) & (pool.vision_range[pair_obs] > 0.0) & ~nbr_is_robot
+                if np.any(blind_nbr):
+                    seen = np.sort(pair_obs.astype(np.int64) * n + pair_nbr)
+                    back = pair_nbr.astype(np.int64) * n + pair_obs
+                    at = np.minimum(np.searchsorted(seen, back), len(seen) - 1)
+                    bias = np.where(blind_nbr & (seen[at] != back), 2.0 * bias, bias)
                 e_i = e_goal[pair_obs]
                 nbr_speed_sq = np.sum(vel[pair_nbr] * vel[pair_nbr], axis=1)
                 intent_oncoming = (nbr_speed_sq < 0.0625) & has_goal[pair_nbr] & (np.sum(e_goal[pair_nbr] * e_i, axis=1) < -0.3)
