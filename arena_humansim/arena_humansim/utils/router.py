@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import functools
 import math
 import threading
@@ -706,6 +707,20 @@ class Router:
         self._no_route = set()
         if want and slow is not None and self._topology is not None:
             self._prefetch(list(want), list(want.values()))
+
+    def twin(self) -> Router:
+        """A router over this one's graph as it is now (mesh, radius, crossing points, lanes, blocked edges and steps)
+        that weighs the steps by a congestion of its own (`set_congestion`): plain lengths until it is given one. It
+        keeps its own weights, trees and record of requests without a route, and shares the rest, which a router only
+        ever replaces, never changes in place; after `set_blocked` or `set_lanes` on this one, whose `_topology` then
+        differs from the twin's, the twin is out of date."""
+        other = copy.copy(self)
+        other._trees, other._seeds, other._uses, other._spare = {}, {}, {}, {}
+        other._ahead = None
+        other._no_route = set()
+        other._slow = None
+        other._data = other._t_data = None
+        return other
 
     def _forget_trees(self) -> None:
         """Drop the cached trees, the record of their use and the trees being built ahead: the weights changed."""

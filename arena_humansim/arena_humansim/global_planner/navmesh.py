@@ -213,6 +213,38 @@ class NoGo:
     blocked: np.ndarray = attrs.field(factory=lambda: np.zeros(0, np.int64))
     routers: dict[tuple[float, bool], Router] = attrs.field(factory=dict)
     body: dict[float, Router] = attrs.field(factory=dict)
+    #: the slowdown per mesh edge of the crowd at the last congestion update (`_nogo_congestion`), and the paces walkers
+    #: kept on its edges (`Paces`)
+    slowdown: np.ndarray | None = None
+    paces: Paces = attrs.field(factory=lambda: Paces())
+
+
+@attrs.define
+class Paces:
+    """How fast the walkers of each body class (`NavMeshPlanner._pace_class`: planning clearance, and whether it can
+    step aside) moved where they walked on one mesh, since the crowd began: per class and mesh edge the sum of the speeds
+    they wanted (their `desired_velocity`) and the sum of the speeds they kept, over the congestion updates that found
+    them walking (`NAVIGATE`) in a triangle the edge bounds. Their ratio is how much longer than at free flow that
+    class takes there (`NavMeshPlanner._class_slowdown`): in a 1.07 m aisle between office chairs a wheelchair keeps
+    0.6 of its speed where an adult keeps nearly all of it, which the density of the crowd does not show."""
+
+    wanted: dict[tuple[float, bool], np.ndarray] = attrs.field(factory=dict)
+    kept: dict[tuple[float, bool], np.ndarray] = attrs.field(factory=dict)
+
+    def note(self, mesh: Mesh, xy: np.ndarray, classes: Sequence[tuple[float, bool]], wanted: np.ndarray, kept: np.ndarray) -> None:
+        """Add the walkers at `xy` of the body classes `classes`, wanting the speeds `wanted` and keeping `kept`, to the
+        edges of the triangles they stand in."""
+        tri = np.asarray(mesh.tri.find_simplex(xy), dtype=np.int64)
+        for klass in sorted(set(classes)):
+            on = (tri >= 0) & np.array([c == klass for c in classes], dtype=bool)
+            if not on.any():
+                continue
+            if klass not in self.wanted:
+                self.wanted[klass] = np.zeros(len(mesh.ea))
+                self.kept[klass] = np.zeros(len(mesh.ea))
+            edges = mesh.he[tri[on]]
+            np.add.at(self.wanted[klass], edges.ravel(), np.repeat(wanted[on], 3))
+            np.add.at(self.kept[klass], edges.ravel(), np.repeat(kept[on], 3))
 
 
 @attrs.define
@@ -469,6 +501,10 @@ class NavMeshPlanner(GlobalPlanner):
         self._mesh_segs = np.zeros((0, 4), dtype=np.float64)
         self._keys_now: set[tuple[float, ...]] = set()
         self._class_of: dict[int, frozenset[str]] = {}
+        #: the paces walkers kept on the main mesh's edges (`Paces`), and per router a planning group used and body class
+        #: (`_pace_class`) the router's twin that weighs its steps by that class's paces (`_paced_router`)
+        self._paces = Paces()
+        self._twins: dict[tuple[int, tuple[float, bool]], tuple[Router, Router, frozenset[str]]] = {}
         #: per blocked walker: the route `_reroute` last saw or made for it with the robots it goes round, and the side it
         #: goes round each robot by (+1 counter-clockwise, -1 clockwise); routers that also keep off robots standing still
         self._rounded: dict[int, tuple[list[Pose2D], tuple]] = {}
@@ -546,6 +582,8 @@ class NavMeshPlanner(GlobalPlanner):
         self._nogo.clear()
         self._mesh = None
         self._router = None
+        self._paces = Paces()
+        self._twins = {}
         self._routers = {}
         self._body_routers = {}
         self._robot_routers = {}
@@ -717,6 +755,7 @@ class NavMeshPlanner(GlobalPlanner):
     def _nogo_congestion(self, nogo: NoGo) -> None:
         """Weigh a walled-off mesh's routers by the crowd of the last congestion update (`_slowdown_at`)."""
         slowdown = None if self._crowd is None else self._weidmann(self._crowd.query_ball_point(nogo.mesh.e_mid, CONGESTION_RADIUS, return_length=True))
+        nogo.slowdown = slowdown
         for router in (nogo.router, *nogo.routers.values()):
             router.set_congestion(slowdown)
 
@@ -805,6 +844,7 @@ class NavMeshPlanner(GlobalPlanner):
                 self._set_slowdown(self._slowdown_at(np.array([(a.state.pose.x, a.state.pose.y) for a in agents], dtype=np.float64).reshape(-1, 2)))
                 for nogo in self._nogo.values():
                     self._nogo_congestion(nogo)
+                self._note_paces(agents, high_level_commands)
         self._class_of = {}
         if self._areas:
             for agent in agents:
@@ -2135,6 +2175,72 @@ class NavMeshPlanner(GlobalPlanner):
         for router, penalty in self._robot_routers.values():
             router.set_congestion(penalty if slowdown is None else slowdown * penalty)
 
+    def _note_paces(self, agents: list, high_level_commands: dict[int, HighLevelCommand]) -> None:
+        """Add the walkers walking now (`NAVIGATE`) to the paces of their body class on the main mesh and on every
+        walled-off one (`Paces`), then weigh the twins of the routers by them (`_pace_twins`)."""
+        assert self._mesh is not None
+        walking = [a for a in agents if getattr(a, "params", None) is not None and (cmd := high_level_commands.get(a.state.agent_id)) is not None and cmd.type == CommandType.NAVIGATE]
+        if walking:
+            xy = np.array([(a.state.pose.x, a.state.pose.y) for a in walking], dtype=np.float64)
+            classes = [self._pace_class(a) for a in walking]
+            wanted = np.array([float(a.params.desired_velocity) for a in walking], dtype=np.float64)
+            kept = np.array([math.hypot(*a.state.velocity) for a in walking], dtype=np.float64)
+            self._paces.note(self._mesh, xy, classes, wanted, kept)
+            for nogo in self._nogo.values():
+                nogo.paces.note(nogo.mesh, xy, classes, wanted, kept)
+        self._pace_twins()
+
+    def _pace_class(self, agent: Any) -> tuple[float, bool]:  # noqa: ANN401 - a BaseAgent
+        """An agent's body class: the clearance it plans with, and whether it cannot step aside (`_cannot_sidestep`).
+        Walkers of one class take the same passages alike: a wheelchair (along its heading, 1.1 m long) slows down in a
+        1 m aisle an adult walks through."""
+        return (self.clearance_for(float(agent.params.agent_radius)), self._cannot_sidestep(agent))
+
+    def _class_slowdown(self, closed: frozenset[str], klass: tuple[float, bool]) -> np.ndarray | None:
+        """The slowdown per edge of the mesh of the halves `closed` for walkers of the body class `klass`: on the edges
+        where walkers of that class walked, the time they took there over the time at their own speed (the sums of
+        `Paces`, at most `CONGESTION_CAP`; a class that stood there takes `CONGESTION_CAP`), where that is above the
+        crowd's density slowdown (`_slowdown_at`); the density slowdown everywhere else. None where neither exists."""
+        paces, density = (self._paces, self._slowdown) if not closed else (self._nogo[closed].paces, self._nogo[closed].slowdown)
+        wanted, kept = paces.wanted.get(klass), paces.kept.get(klass)
+        if wanted is None or kept is None:
+            return density
+        seen = wanted > 0.0
+        took = np.full(len(wanted), CONGESTION_CAP)
+        moved = seen & (kept > 0.0)
+        took[moved] = np.clip(wanted[moved] / kept[moved], 1.0, CONGESTION_CAP)
+        slow = np.ones(len(wanted)) if density is None else np.array(density, dtype=np.float64)
+        slow[seen] = np.maximum(slow[seen], took[seen])
+        return slow
+
+    def _paced_router(self, router: Router, klass: tuple[float, bool], closed: frozenset[str]) -> Router:
+        """`router`, for walkers of the body class `klass`, weighed by that class's paces (`_class_slowdown`): a twin of
+        it (`Router.twin`) once walkers of the class walked on its mesh, while the congestion is weighed at all. Without
+        it, every class takes the passage the crowd's density prices lowest, and a wheelchair is sent down an aisle 0.6 m
+        shorter where it takes 6 s longer than by the door (office_1)."""
+        paces = self._paces if not closed else self._nogo_for(closed).paces
+        if self._congestion_interval <= 0.0 or klass not in paces.wanted:
+            return router
+        hit = self._twins.get((id(router), klass))
+        if hit is not None and hit[0] is router and hit[1]._topology is router._topology:
+            return hit[1]
+        twin = router.twin()
+        twin.set_congestion(self._class_slowdown(closed, klass))
+        self._twins[(id(router), klass)] = (router, twin, closed)
+        return twin
+
+    def _pace_twins(self) -> None:
+        """Weigh every router twin by its class's paces as they are now; drop the twins of routers no longer in use."""
+        slow: dict[tuple[frozenset[str], tuple[float, bool]], np.ndarray | None] = {}
+        for key, (router, twin, closed) in list(self._twins.items()):
+            if twin._topology is not router._topology or (closed and closed not in self._nogo):
+                del self._twins[key]
+                continue
+            klass = key[1]
+            if (closed, klass) not in slow:
+                slow[(closed, klass)] = self._class_slowdown(closed, klass)
+            twin.set_congestion(slow[(closed, klass)])
+
     def forget_agents(self) -> None:
         super().forget_agents()
         # the crowd's weight on the routes, and when it is weighed next
@@ -2142,6 +2248,9 @@ class NavMeshPlanner(GlobalPlanner):
         self._set_slowdown(None)
         for nogo in self._nogo.values():
             self._nogo_congestion(nogo)
+            nogo.paces = Paces()
+        self._paces = Paces()
+        self._twins.clear()
         self._congestion_tick = 0
         self._congestion_updated = False
         # what is kept per walker
@@ -2461,10 +2570,10 @@ class NavMeshPlanner(GlobalPlanner):
             for group in by_target.values():
                 plans.update(self._plan_group(self._router, group))
             return plans
-        by_goal: dict[tuple[float, float, float, frozenset[str], bool], list[tuple[int, Pose2D, Pose2D]]] = {}
+        by_goal: dict[tuple[float, float, float, frozenset[str], bool, bool], list[tuple[int, Pose2D, Pose2D]]] = {}
         for agent_id, agent_pos, target in requests:
             clearance = self.clearance_for(self._radius_of(agent_id))
-            by_goal.setdefault((target.x, target.y, clearance, self._class_of.get(agent_id, frozenset()), self._keeps_lanes(agent_id)), []).append((agent_id, agent_pos, target))
+            by_goal.setdefault((target.x, target.y, clearance, self._class_of.get(agent_id, frozenset()), self._keeps_lanes(agent_id), agent_id in self._sides), []).append((agent_id, agent_pos, target))
         # the groups plan side by side (`together`): the searches their routers hand out run at once
         for found in run_steps(together(*(self._plan_goal_steps(key, group) for key, group in by_goal.items()))):
             plans.update(found)
@@ -2475,11 +2584,14 @@ class NavMeshPlanner(GlobalPlanner):
                 self._route_slow.pop(aid, None)
         return plans
 
-    def _plan_goal_steps(self, key: tuple[float, float, float, frozenset[str], bool], group: list[tuple[int, Pose2D, Pose2D]]) -> Steps[dict[int, list[Pose2D] | None]]:
-        """The routes of one group of `_plan` (one target, clearance, closed halves and lane keeping): a planning step."""
-        _, _, clearance, closed, lanes = key
-        base = self._base(closed, lanes)
-        router = self._router_for(clearance, closed, lanes)
+    def _plan_goal_steps(self, key: tuple[float, float, float, frozenset[str], bool, bool], group: list[tuple[int, Pose2D, Pose2D]]) -> Steps[dict[int, list[Pose2D] | None]]:
+        """The routes of one group of `_plan` (one target, clearance, closed halves, lane keeping and whether its
+        walkers cannot step aside): a planning step. Both its routers weigh the steps by the paces of the group's body
+        class where walkers of that class walked (`_paced_router`)."""
+        _, _, clearance, closed, lanes, side = key
+        klass = (clearance, side)
+        base = self._paced_router(self._base(closed, lanes), klass, closed)
+        router = self._paced_router(self._router_for(clearance, closed, lanes), klass, closed)
         found = yield from self._plan_group_steps(router, group, base)
         if router is not base:
             # no route keeps the margin (a door narrower than the agent's comfort): the bare inflation radius
