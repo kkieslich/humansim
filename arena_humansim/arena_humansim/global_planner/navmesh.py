@@ -738,7 +738,7 @@ class NavMeshPlanner(GlobalPlanner):
     def _router_for(self, clearance: float, closed: frozenset[str] = frozenset(), lanes: bool = True, fits: float = 0.0) -> Router:
         """The router that keeps `clearance` from the walls, built on first use; with `lanes` False one without lane
         costs (`_keeps_lanes`), the same where the lanes have no weight. With `fits` (a clearance above `clearance`), one
-        that ranks routes by their length closer than `fits` to a wall first (`Router` `fits`)."""
+        that ranks routes by their length through passages too narrow for `fits` first (`Router` `fits`)."""
         assert self._router is not None and self._mesh is not None
         field, weight = self._lanes()
         lanes = lanes or weight == 0.0
@@ -769,7 +769,7 @@ class NavMeshPlanner(GlobalPlanner):
     def _fallback(self, clearance: float, closed: frozenset[str] = frozenset(), lanes: bool = True) -> Router:
         """The router of walkers that plan at `clearance` and find no route that keeps it: the inflation router
         (`_base`) where `clearance` is no wider, else one at the inflation radius that takes the way with the least
-        length closer than `clearance` to a wall, where the walker does not fit as it plans (`_router_for` `fits`). The
+        length through passages too narrow for `clearance`, where the walker does not fit as it plans (`_router_for` `fits`). The
         bare inflation router picks among such ways by length and lanes alone: on office_1 the door way into the east
         desks has about 5 m below a wheelchair's 1.2 m and the aisle between the desk rows 12-17 m, their prices within a
         few per cent, so an object anywhere along either tipped wheelchairs from one to the other."""

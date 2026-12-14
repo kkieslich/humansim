@@ -687,10 +687,10 @@ class Router:
     way and its full weight the other. The picked channel is funnelled through its passages, each narrowed to the side
     of the walker's lane where its route crosses it there, so the taut path keeps the lane.
 
-    With `fits` (a clearance above the radius), a router ranks routes by their length closer than `fits` to a wall first,
-    and by their price only among routes with as much of it (`_tight`): the fallback of walkers that plan at `fits` and
-    find no way that keeps it, so the way they take is the one with the least of it they do not fit, not the one a lane
-    or an object nearby makes a little cheaper."""
+    With `fits` (a clearance above the radius), a router ranks routes by their length through passages too narrow for
+    `fits` first, and by their price only among routes with as much of it (`_tight`): the fallback of walkers that plan
+    at `fits` and find no way that keeps it, so the way they take is the one with the least of it they do not fit, not
+    the one a lane or an object nearby makes a little cheaper."""
 
     def __init__(self, mesh: Mesh, radius: float, comfort_radius: float, lanes: LaneField | None = None, lane_weight: float = 0.0, fits: float = 0.0) -> None:
         if 2 * radius > mesh.reach:
@@ -698,7 +698,7 @@ class Router:
         self.mesh = mesh
         self.r = radius
         self.fits = fits if fits > radius else 0.0
-        #: per step of the forward graph its length closer than `fits` to a wall, None without `fits`
+        #: per step of the forward graph its length through passages too narrow for `fits` (`_graph`), None without `fits`
         self._tight: np.ndarray | None = None
         #: what a metre of it costs under the current weights (`_narrowed`)
         self._tight_scale = 0.0
@@ -912,7 +912,7 @@ class Router:
         self._open = ~mesh.e_con & (mesh.e_len >= 2 * self.r - 1e-9)
         self._open[self._blocked] = False
         m = (mesh.arc_w >= 2 * self.r - 1e-9) & self._open[mesh.arc_a] & self._open[mesh.arc_b]
-        a, b = mesh.arc_a[m], mesh.arc_b[m]
+        a, b, width = mesh.arc_a[m], mesh.arc_b[m], mesh.arc_w[m]
         na, nb = self._s_cnt[a], self._s_cnt[b]
         pairs = na * nb
         arc = np.repeat(np.arange(len(a)), pairs)
@@ -922,6 +922,7 @@ class Router:
         src, dst = np.concatenate([ia, ib]), np.concatenate([ib, ia])
         order, indptr = _stable_order(src, N)
         src, dst = src[order], dst[order]
+        width = np.concatenate([width[arc], width[arc]])[order]
         # components of the crossing points, both sides of a point in one: a start and a goal in one triangle enter it
         # from its edges' two sides
         _, comp = connected_components(csr_matrix((np.ones(len(src)), dst, indptr), shape=(N, N)), directed=False)
@@ -939,13 +940,16 @@ class Router:
         tri = np.where((a0 >= 0) & ((a0 == b0) | (a0 == b1)), a0, a1)
         src, dst = 2 * src + (tri != a0), 2 * dst + (tri == b0)
         order, indptr = _stable_order(src, 2 * N)
-        src, dst, base = src[order], dst[order], base[order]
+        src, dst, base, width = src[order], dst[order], base[order], width[order]
         t_order, t_indptr = _stable_order(dst, 2 * N)
         self._tight = None
         if self.fits > 0.0:
-            index = self._index
-            self._tight = np.empty(len(src))
-            _within_lengths(self._xy[src // 2], self._xy[dst // 2], self.fits, index.A, index.B, float(index.lo[0]), float(index.lo[1]), index.h, int(index.nmax[0]), int(index.nmax[1]), index.NX, index.keys, index.start, index.end, index.items, self._tight)
+            # a step through a passage narrower than `2 * fits` (its arc's width, `Mesh.arc_w`) counts its length closer
+            # than `fits` to a wall: where the walker does not fit there, not where it brushes a wall it could step off
+            # nor how far the step runs on into the room beyond the passage
+            narrow = np.flatnonzero(width < 2.0 * self.fits - 1e-9)
+            self._tight = np.zeros(len(src))
+            self._tight[narrow] = self._line_tight(self._xy[src[narrow] // 2], self._xy[dst[narrow] // 2])
         self._topology = (src, dst, base, t_order)
         self._indptr, self._indices, self._comp = indptr, dst, np.repeat(comp, 2)
         self._t_indptr, self._t_indices = t_indptr, src[t_order]
@@ -974,8 +978,8 @@ class Router:
         return hit
 
     def _narrowed(self, weights: np.ndarray, transposed: bool) -> np.ndarray:
-        """`weights` (of the forward or the transposed graph) with each step's length closer than `fits` to a wall
-        (`_tight`) priced at the sum of all weights over `VERIFY_EPS`: a route with `VERIFY_EPS` less of it
+        """`weights` (of the forward or the transposed graph) with each step's length through passages too narrow for
+        `fits` (`_tight`) priced at the sum of all weights over `VERIFY_EPS`: a route with `VERIFY_EPS` less of it
         costs less than any route with more, whatever their prices (a route's price is below the sum of all steps'), so
         the search ranks routes by that length first and by price among equal ones. The weights as they are without."""
         if not self._tightens():
@@ -986,11 +990,13 @@ class Router:
         return weights + self._tight_scale * narrow
 
     def _tightens(self) -> bool:
-        """Whether routes are ranked by their length closer than `fits` to a wall (`_narrowed`): some step has some."""
+        """Whether routes are ranked by their length through passages too narrow for `fits` (`_narrowed`): some step has
+        some."""
         return self._tight is not None and bool(self._tight.any())
 
     def _line_tight(self, A: np.ndarray, B: np.ndarray) -> np.ndarray:
-        """Per segment A->B its length closer than `fits` to a wall."""
+        """Per segment A->B its length closer than `fits` to a wall: through passages too narrow for `fits` it is the length
+        that counts (`_tight`); a sight line keeps the comfort radius, so it has none where `fits` is no more."""
         index, out = self._index, np.empty(len(A))
         _within_lengths(np.ascontiguousarray(A, dtype=np.float64), np.ascontiguousarray(B, dtype=np.float64), self.fits, index.A, index.B, float(index.lo[0]), float(index.lo[1]), index.h, int(index.nmax[0]), int(index.nmax[1]), index.NX, index.keys, index.start, index.end, index.items, out)
         return out
@@ -1637,8 +1643,8 @@ class Router:
             if not ok.all():
                 continue
             none = np.zeros(0, np.int64)
-            # a router that ranks by the length too close to the walls (`_tightens`) takes the sight line here only with
-            # none of it: with some, a way round may have less, which the search finds
+            # a router that ranks by the length too narrow (`_tightens`) takes the sight line here only with none of it:
+            # with some, a way round may have less, which the search finds
             if try_line_of_sight and self._sight(s[None], g[None])[0] and not (self._tightens() and self._line_tight(s[None], g[None])[0] > VERIFY_EPS):
                 out[k] = (np.array([s, g]), none)
                 continue
@@ -1734,11 +1740,13 @@ class Router:
         euclid = np.hypot(*(starts - g).T)
 
         if self._tightens():
-            # the price of the best channel and its length too close to the walls are apart in `reach` up to
-            # `VERIFY_EPS` (`_narrowed`): a sight line with no more of that length than the channel, priced as above
+            # the price of the best channel and its length too narrow are apart in `reach` up to `VERIFY_EPS`
+            # (`_narrowed`): a sight line with less of that length than the channel, or as much and priced as above
             tight = self._line_tight(starts, np.repeat(g[None], n, 0))
-            fair = np.isfinite(reach) & (tight <= reach / self._tight_scale + VERIFY_EPS)
-            cand = np.nonzero(ok & (~np.isfinite(reach) | (fair & (reach - self._tight_scale * tight <= 1.5 * euclid + 1.0)) | (ts == gt[0])))[0]
+            best = np.where(np.isfinite(reach), reach / max(self._tight_scale, 1e-300), np.inf)
+            less = tight < best - VERIFY_EPS
+            even = (np.abs(tight - best) <= VERIFY_EPS) & (reach - self._tight_scale * tight <= 1.5 * euclid + 1.0)
+            cand = np.nonzero(ok & (~np.isfinite(reach) | less | even | (ts == gt[0])))[0]
         else:
             cand = np.nonzero(ok & (~np.isfinite(reach) | (reach <= 1.5 * euclid + 1.0) | (ts == gt[0])))[0]
         if not verify:  # priced only: a route in sight of its goal funnels to the straight line anyway
