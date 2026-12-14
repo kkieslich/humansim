@@ -95,6 +95,8 @@ TURN_HOLD = 1.0
 #: Routes are measured for narrow stretches at points this far apart [m]; a stretch's width at a point is its narrowest
 #: chord through the point within `TURN_TILT` of square to the route, measured up to `TURN_FAR` from it
 TURN_STEP, TURN_FAR = 0.25, 2.0
+#: Where a narrow stretch ends between two spots is found to `TURN_STEP` halved this often (8 mm)
+TURN_REFINE = 5
 TURN_TILT = (0.0, math.pi / 6, -math.pi / 6, math.pi / 3, -math.pi / 3)
 #: A walker that has moved less than `STALL_M` in this long while not held for its turn no longer keeps those at the
 #: other end of its narrow stretch waiting (one that stands in or before the stretch for another reason) [s]
@@ -1492,6 +1494,34 @@ class NavMeshPlanner(GlobalPlanner):
         spots, tangents = sample(points, TURN_STEP)
         s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(spots, axis=0).T))])
         normal = np.column_stack([-tangents[:, 1], tangents[:, 0]])
+        width = self._chords(spots, normal, limit)
+        tight = width < limit
+        edges = np.flatnonzero(np.diff(np.concatenate([[False], tight, [False]]).astype(np.int8)))
+        # two with no room between them to wait for the second are one: its hold line lies in the first, where the walker
+        # is no longer held, so it would step back and forth between the two for good. A wheelchair at that line still
+        # has its back in the first: it waits there in the way out of the first and into the second. The room is
+        # measured between where the two end, not between the spots: those lie up to `TURN_STEP` within them, where
+        # along the route they fall, so two the same distance apart were one stretch or two by where the walker stood
+        body = max((limit - WIDEST_BODY - PASS_GAP) / 2.0, MIN_BODY_RADIUS)
+        room = TURN_HOLD + max(body, half)
+        heads, tails = edges[::2], edges[1::2]
+        gaps = self._tight_from(spots, normal, s, heads[1:] - 1, limit, False) - self._tight_from(spots, normal, s, tails[:-1] - 1, limit, True) if len(heads) > 1 else np.zeros(0)
+        spans: list[tuple[int, int]] = []
+        for k, (a, b) in enumerate(zip(heads.tolist(), tails.tolist(), strict=True)):
+            if spans and float(gaps[k - 1]) < room:
+                spans[-1] = (spans[-1][0], b)
+            else:
+                spans.append((a, b))
+        narrows = []
+        for a, b in spans:
+            start = float(s[a]) if a else -self._narrow_behind(points, limit)
+            line = start - TURN_HOLD
+            narrows.append((Narrow(start, float(s[b - 1]), line, spots[a:b], tangents[a:b], self._steps_back(points, line, body)), float(width[a:b].min())))
+        return TurnWay(waypoints, points, at, narrows)
+
+    def _chords(self, spots: np.ndarray, normal: np.ndarray, limit: float) -> np.ndarray:
+        """Per spot the narrowest chord through it within `TURN_TILT` of `normal` (square to the route), and at most its
+        width between free wall ends (`_jamb_width`), as `_turn_way` measures a route."""
         width = self._cast(spots, normal, TURN_FAR) + self._cast(spots, -normal, TURN_FAR)
         slant = np.flatnonzero(width < 2.0 * limit)
         for tilt in TURN_TILT[1:]:
@@ -1503,25 +1533,22 @@ class NavMeshPlanner(GlobalPlanner):
         ends = self._free_ends()
         if len(ends):
             width = np.minimum(width, self._jamb_width(spots, normal, ends, limit))
-        tight = width < limit
-        edges = np.flatnonzero(np.diff(np.concatenate([[False], tight, [False]]).astype(np.int8)))
-        # two with no room between them to wait for the second are one: its hold line lies in the first, where the walker
-        # is no longer held, so it would step back and forth between the two for good. A wheelchair at that line still
-        # has its back in the first: it waits there in the way out of the first and into the second
-        body = max((limit - WIDEST_BODY - PASS_GAP) / 2.0, MIN_BODY_RADIUS)
-        room = TURN_HOLD + max(body, half)
-        spans: list[tuple[int, int]] = []
-        for a, b in zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True):
-            if spans and float(s[a] - s[spans[-1][1] - 1]) < room:
-                spans[-1] = (spans[-1][0], b)
-            else:
-                spans.append((a, b))
-        narrows = []
-        for a, b in spans:
-            start = float(s[a]) if a else -self._narrow_behind(points, limit)
-            line = start - TURN_HOLD
-            narrows.append((Narrow(start, float(s[b - 1]), line, spots[a:b], tangents[a:b], self._steps_back(points, line, body)), float(width[a:b].min())))
-        return TurnWay(waypoints, points, at, narrows)
+        return width
+
+    def _tight_from(self, spots: np.ndarray, normal: np.ndarray, s: np.ndarray, i: np.ndarray, limit: float, inside: bool) -> np.ndarray:
+        """Where along the route a stretch narrower than `limit` ends between spots `i` and `i + 1` (`inside`: spot `i`
+        is in it and `i + 1` is not; else the other way round): halved `TURN_REFINE` times along the leg between them,
+        measured as `_chords` does at the spots (the normal of spot `i`, whose leg that is)."""
+        lo, hi = np.zeros(len(i)), np.ones(len(i))
+        if not len(i):
+            return lo
+        step = spots[i + 1] - spots[i]
+        for _ in range(TURN_REFINE):
+            mid = (lo + hi) / 2.0
+            narrow = self._chords(spots[i] + mid[:, None] * step, normal[i], limit) < limit
+            within = narrow if inside else ~narrow
+            lo, hi = np.where(within, mid, lo), np.where(within, hi, mid)
+        return s[i] + (lo + hi) / 2.0 * (s[i + 1] - s[i])
 
     def _steps_back(self, points: np.ndarray, line: float, body: float) -> bool:
         """Whether a walker of radius `body` can step back to the hold line `line` metres along the route `points`. One
