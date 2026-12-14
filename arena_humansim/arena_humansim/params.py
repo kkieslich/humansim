@@ -50,7 +50,7 @@ ANIMATION = Param[str]("animation", "noop", "Animation module name.")
 COLLISION = Param[str]("collision", "wall_projection", "Collision resolver module name.")
 OCCLUSION = Param[str]("occlusion", "bitmap", "Occlusion module name.")
 FRAME_ID = Param[str]("frame_id", "map", "TF frame stamped on every published pose, wall and marker.")
-START_ON_REQUEST = Param[bool]("start_on_request", False, "Subsystem mode: after a reset or remove-all, tick only once start_clock gives the epoch of the first tick.")
+START_ON_REQUEST = Param[bool]("start_on_request", False, "Subsystem mode: at startup and after a reset or remove-all, tick only once start_clock gives the epoch of the first tick.")
 INPUT_BARRIER = Param[bool](
     "input_barrier",
     False,

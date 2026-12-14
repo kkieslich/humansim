@@ -8,6 +8,7 @@ dependencies = [
     "pyyaml",
     "numpy",
     "scipy",
+    "matplotlib",
     "numba",
     "py_trees",
     "pyastar2d",
@@ -33,7 +34,7 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers -p no:launch_testing -p no:launch_ros"
 markers = [
     "ros: requires a sourced ROS2 environment",
     "slow: long-running tests",
