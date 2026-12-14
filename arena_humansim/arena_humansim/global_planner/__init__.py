@@ -10,7 +10,7 @@ import attrs
 import numpy as np
 
 from arena_humansim.core.agents import BaseAgent
-from arena_humansim.core.pool import KIND_ROBOT, PoolAware
+from arena_humansim.core.pool import KIND_ROBOT, AgentPool, PoolAware
 from arena_humansim.params import LANE_SIDES, LANE_WEIGHT  # noqa: F401 - the node parameters' defaults, re-exported
 from arena_humansim.utils import ModuleRegistry
 from arena_humansim.utils.loggable import Loggable
@@ -182,6 +182,8 @@ UNROUTABLE_STAND, UNROUTABLE_STAND_S = 0.5, 2.0
 class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
     def __init__(self, replan_distance: float = 1.0) -> None:
         self._replan_distance = replan_distance
+        #: the pool the agent manager attached: whom the local planner held still for a robot (`_halted_for_robot`)
+        self._pool: AgentPool | None = None
         self._path_cache: dict[int, tuple[tuple[float, float], list[Pose2D], np.ndarray, int]] = {}
         self._cached_results: dict[int, Pose2D] = {}
         self._wall_segments: list[Segment] = []
@@ -370,8 +372,9 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         against a wall. Each plans anew with the passage it is stuck in priced up for it alone (`_stuck`): the stretch of
         its route `STUCK_AHEAD` ahead, at the slowdown it met there. The passages a walker stalled in add up, and all of
         them stay priced in its plans until it advances `STALL_M` along its route again: a replan cannot send it back
-        into the passage it just left. A walker held for its turn at a narrow passage (`_waiting`) and one at its target
-        start counting afresh (one at its target forgets its passages; one held keeps them); one with no route counts
+        into the passage it just left. A walker held for its turn at a narrow passage (`_waiting`), one the local planner
+        holds still for a robot in its path (`_halted_for_robot`) and one at its target start counting afresh (one at its
+        target forgets its passages; one held keeps them); one with no route counts
         its progress towards its target. Passing a waypoint, a new route and a new target are no reset: the progress is
         measured on the route the walker followed, so a walker following a moving target stalls as any other. Counts
         this `compute` as one tick."""
@@ -398,7 +401,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             pos, target = positions[aid], navigate[aid]
             entry = self._progress.get(aid)
             left = math.hypot(target.x - pos.x, target.y - pos.y)
-            if entry is None or left <= STALL_M or self._waiting(aid):
+            if entry is None or left <= STALL_M or self._waiting(aid) or self._halted_for_robot(aid):
                 self._progress[aid] = (pos.x, pos.y, 0.0, 0.0, self._tick)
                 if entry is None or left <= STALL_M:
                     self._stuck.pop(aid, None)
@@ -432,6 +435,19 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
     def _waiting(self, agent_id: int) -> bool:
         """Whether the agent waits on purpose (held for its turn at a narrow passage): no stall. None does here."""
         return False
+
+    def attach(self, pool: AgentPool) -> None:
+        self._pool = pool
+
+    def _halted_for_robot(self, agent_id: int) -> bool:
+        """Whether the local planner holds the agent still for a robot in its path (`AgentPool.robot_halted`, set on the
+        last tick, e.g. a long-cane user with `robot_response: halt`): it waits for the robot to pass, it has not stalled."""
+        if self._pool is None:
+            return False
+        try:
+            return bool(self._pool.robot_halted[self._pool.idx(agent_id)])
+        except KeyError:
+            return False
 
     def paths(self, legs: Sequence[tuple[Pose2D, Pose2D]]) -> list[list[Pose2D] | None]:
         """The planned path of each (start, goal) leg between snapped terminals, None where none reaches the goal."""
