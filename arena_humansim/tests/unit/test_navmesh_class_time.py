@@ -98,8 +98,8 @@ def test_a_way_no_walker_of_the_class_walked_keeps_the_crowds_density_price(agen
     assert seen.any() and not seen.all()
     assert np.array_equal(paced[~seen], planner._slowdown[~seen])
     assert (paced[seen] >= planner._slowdown[seen]).all()
-    usual = planner._paces.wanted[chair].sum() / planner._paces.kept[chair].sum()  # the class's pace over all it walked
-    assert paced[seen].max() == pytest.approx(5.0 / usual)  # 1.0 m/s wanted, 0.2 kept in the corridor
+    # 1.0 m/s wanted, 0.2 kept in the corridor, narrower than a wheelchair plans for, against 1.0 in the hall
+    assert paced[seen].max() == pytest.approx(5.0)
     # a class that walked at its own speed is priced by the density alone
     adult = (planner.clearance_for(0.25), False)
     assert np.array_equal(planner._class_slowdown(frozenset(), adult), planner._slowdown)
@@ -155,3 +155,15 @@ def test_a_pace_is_the_distance_made_good_since_the_last_update_not_the_speed_at
     chair.state.pose.x += 0.1 * DT
     planner.compute([chair], _go([chair], (-12.0, 0.0)))
     assert np.allclose(planner._paces.kept[klass], kept) and np.allclose(planner._paces.wanted[klass], wanted)
+
+
+def test_a_class_slow_on_floor_wide_enough_for_it_is_priced_there_by_the_density(agent_factory: Callable[..., BaseAgent]) -> None:
+    """Wheelchairs that crept across the hall, wide enough for them, and went through the narrow corridor at their speed:
+    the hall is the crowd's to price, not the class's, and the corridor is no slower than they walk, so the next
+    wheelchair keeps the short way."""
+    planner = _planner()
+    _observe(planner, agent_factory, chair_speed=1.0, adult_speed=1.0, hall_speed=0.2)
+    chair = (planner.clearance_for(0.325), True)
+    assert planner._paces.wanted[chair].any()
+    assert np.array_equal(planner._class_slowdown(frozenset(), chair), planner._slowdown)
+    assert abs(_route_y(planner, agent_factory, chair=True)) < HALF

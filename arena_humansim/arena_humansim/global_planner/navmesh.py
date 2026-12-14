@@ -232,6 +232,18 @@ class Paces:
 
     wanted: dict[tuple[float, bool], np.ndarray] = attrs.field(factory=dict)
     kept: dict[tuple[float, bool], np.ndarray] = attrs.field(factory=dict)
+    #: per edge the widest way through it (`Mesh.arc_w`, exact up to the mesh's reach), what tells floor narrower than a
+    #: class plans for, with the mesh it was measured on
+    width: tuple[Mesh, np.ndarray] | None = None
+
+    def widths(self, mesh: Mesh) -> np.ndarray:
+        """Per edge of `mesh` the width of the widest way through it, through either triangle it bounds."""
+        if self.width is None or self.width[0] is not mesh:
+            width = np.zeros(len(mesh.ea))
+            np.maximum.at(width, mesh.arc_a, mesh.arc_w)
+            np.maximum.at(width, mesh.arc_b, mesh.arc_w)
+            self.width = (mesh, width)
+        return self.width[1]
 
     def note(self, mesh: Mesh, xy: np.ndarray, classes: Sequence[tuple[float, bool]], wanted: np.ndarray, kept: np.ndarray) -> None:
         """Add the walkers at `xy` of the body classes `classes`, wanting the speeds `wanted` and keeping `kept`, to the
@@ -2225,24 +2237,32 @@ class NavMeshPlanner(GlobalPlanner):
 
     def _class_slowdown(self, closed: frozenset[str], klass: tuple[float, bool]) -> np.ndarray | None:
         """The slowdown per edge of the mesh of the halves `closed` for walkers of the body class `klass`: on the edges
-        where walkers of that class walked, how much longer they took there than they take on all the floor they walked
-        (the ratio of the sums of `Paces` on the edge over that over every edge, at least 1 and at most
+        narrower than the class plans for (free edges with no way through them as wide as twice its planning clearance,
+        `klass[0]`; `Paces.widths`) where walkers of the class walked, how much longer they took there than on the floor wide enough for them (the
+        ratio of the sums of `Paces` on the edge over that over every such wide edge they walked, at least 1 and at most
         `CONGESTION_CAP`; a class that stood there takes `CONGESTION_CAP`), where that is above the crowd's density
         slowdown (`_slowdown_at`); the density slowdown everywhere else. None where neither exists.
 
-        Relative to the class's own pace: walkers make good about a quarter less than the speed they want wherever they
-        walk (they sway, turn, give way, and the distance since the last update is a chord of their path), on open
-        corridor floor as in an aisle. Taken as it is, that priced every edge a class had walked a quarter above those it
-        had not, which the density prices at free flow, and sent its routes onto the floor no one of its class had
-        walked: on the L-bend smoke corridor long-cane users walked 2.8 m further and arrived 7.6 s later, wheelchair
-        users 5.7 s later. Against its own pace an edge costs more only where the class is slower than it usually is, as
-        wheelchairs in a 1 m aisle between office chairs."""
+        Only below the planning clearance: there the router that keeps the class's clearance has no way, and the
+        inflation router's fallback sees only length, so a wheelchair took a 1 m aisle between office chairs where it
+        keeps 0.6 of its speed. On floor wide enough for it a class walks as the crowd lets it, which the density prices;
+        its pace there is the crowd's, plus a quarter it makes good less than it wants wherever it walks (it sways, turns
+        and gives way, and the distance since the last update is a chord of its path), plus the noise of few walkers per
+        edge. Priced too, that put every edge a class had walked above those it had not, and sent its routes onto
+        unwalked floor: on the smoke corridors, all of them wider than any class plans for, long-cane users walked 2.8 m
+        further and wheelchair users arrived 5.7 to 6.5 s later. Against its pace on wide floor, a narrow edge costs more
+        only where the class is slower there than it walks."""
         paces, density = (self._paces, self._slowdown) if not closed else (self._nogo[closed].paces, self._nogo[closed].slowdown)
         wanted, kept = paces.wanted.get(klass), paces.kept.get(klass)
         if wanted is None or kept is None:
             return density
-        seen = wanted > 0.0
-        usual = float(wanted.sum() / kept.sum()) if kept.sum() > 0.0 else 1.0
+        mesh = self._mesh if not closed else self._nogo[closed].mesh
+        assert mesh is not None
+        free = ~mesh.e_con
+        narrow = free & (paces.widths(mesh) < 2.0 * klass[0] - 1e-9)
+        wide = (wanted > 0.0) & free & ~narrow
+        usual = float(wanted[wide].sum() / kept[wide].sum()) if kept[wide].sum() > 0.0 else 1.0
+        seen = (wanted > 0.0) & narrow
         took = np.full(len(wanted), CONGESTION_CAP)
         moved = seen & (kept > 0.0)
         took[moved] = np.clip(wanted[moved] / kept[moved] / max(usual, 1.0), 1.0, CONGESTION_CAP)
