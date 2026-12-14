@@ -10,6 +10,7 @@ import numpy as np
 from numba import njit
 
 from arena_humansim.core.agents.types import KINEMATICS, Passage, WallTrailing
+from arena_humansim.utils.const import DISTANCE_TOLERANCE
 from arena_humansim.utils.directional_lanes import LANE_ACROSS, LaneField
 from arena_humansim.utils.mesh import TOL, Mesh, SegIndex, _pt_seg, _seg_seg
 from arena_humansim.utils.router import VERIFY_EPS, Router, Steps, run_steps, together
@@ -2176,10 +2177,18 @@ class NavMeshPlanner(GlobalPlanner):
             router.set_congestion(penalty if slowdown is None else slowdown * penalty)
 
     def _note_paces(self, agents: list, high_level_commands: dict[int, HighLevelCommand]) -> None:
-        """Add the walkers walking now (`NAVIGATE`) to the paces of their body class on the main mesh and on every
-        walled-off one (`Paces`), then weigh the twins of the routers by them (`_pace_twins`)."""
+        """Add the walkers walking now to the paces of their body class on the main mesh and on every walled-off one
+        (`Paces`), then weigh the twins of the routers by them (`_pace_twins`). Walking: told to `NAVIGATE`, and not yet at
+        its target as the behaviour tree counts it (`DISTANCE_TOLERANCE`): one standing at a desk or a queue's slot it
+        walked to is not slow there."""
         assert self._mesh is not None
-        walking = [a for a in agents if getattr(a, "params", None) is not None and (cmd := high_level_commands.get(a.state.agent_id)) is not None and cmd.type == CommandType.NAVIGATE]
+        walking = []
+        for agent in agents:
+            cmd = high_level_commands.get(agent.state.agent_id)
+            if getattr(agent, "params", None) is None or cmd is None or cmd.type != CommandType.NAVIGATE:
+                continue
+            if math.hypot(agent.state.pose.x - cmd.target_pose.x, agent.state.pose.y - cmd.target_pose.y) >= DISTANCE_TOLERANCE:
+                walking.append(agent)
         if walking:
             xy = np.array([(a.state.pose.x, a.state.pose.y) for a in walking], dtype=np.float64)
             classes = [self._pace_class(a) for a in walking]
