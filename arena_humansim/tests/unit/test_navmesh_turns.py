@@ -493,3 +493,22 @@ def test_one_held_just_beyond_a_pinch_stays_held_as_the_crowd_jostles_it_back(ag
     planner.compute([coming_west, coming_east], targets)
     assert _hold(planner, 2) is not None
     assert _hold(planner, 1) is None
+
+
+def test_a_planner_that_forgot_its_crowd_holds_no_turns(agent_factory: Callable[..., BaseAgent]) -> None:
+    """`forget_agents` leaves the turns of the last crowd behind in nothing: the next crowd reuses the ids, and one sent
+    back, or counted out of a stretch, under an id would hold the walker that has the id next. The passage of
+    `test_one_jammed_inside_by_one_waiting_for_it_rolls_back_once_the_other_end_has_the_passage` sends one back."""
+    planner = _planner(1.0)
+    inside, waiting = _walker(agent_factory, 1, 4.5), _walker(agent_factory, 2, 8.0)
+    planner.compute([inside, waiting], _go({1: EAST, 2: WEST}))
+    hold = _hold(planner, 2)
+    assert hold is not None
+    waiting.state.pose.x, waiting.state.pose.y = hold[0], hold[1]
+    for _ in range(int((TURN_YIELD_S + TURN_STUCK_S) / 0.05) + 40):
+        planner.compute([inside, waiting], _go({1: EAST, 2: WEST}))
+    assert planner._turn_rolled and planner._turn_out
+    planner.forget_agents()
+    new = _planner(1.0)
+    turns = {name for name in vars(new) if name.startswith("_turn_")}
+    assert {name: vars(planner)[name] for name in turns} == {name: vars(new)[name] for name in turns}
