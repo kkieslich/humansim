@@ -11,11 +11,10 @@ from collections.abc import Callable
 import attrs
 import numpy as np
 import pytest
-
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import SampledLocomotion
 from arena_humansim.global_planner import LANE_WEIGHT
-from arena_humansim.global_planner.navmesh import PASS_GAP, TURN_HOLD, TURN_STUCK_S, TURN_YIELD_S, Narrow, NavMeshPlanner
+from arena_humansim.global_planner.navmesh import PASS_GAP, TURN_HOLD, TURN_STEP, TURN_STUCK_S, TURN_YIELD_S, WIDEST_BODY, Narrow, NavMeshPlanner
 from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
 WEST, EAST = (-12.0, 0.0), (12.0, 0.0)
@@ -512,3 +511,17 @@ def test_a_planner_that_forgot_its_crowd_holds_no_turns(agent_factory: Callable[
     new = _planner(1.0)
     turns = {name for name in vars(new) if name.startswith("_turn_")}
     assert {name: vars(planner)[name] for name in turns} == {name: vars(new)[name] for name in turns}
+
+
+@pytest.mark.parametrize("x", [8.0 + k * TURN_STEP / 8.0 for k in range(8)])
+def test_two_pinches_with_no_room_between_them_are_one_stretch_wherever_the_route_starts(x: float) -> None:
+    """The aisle of `_chairs_planner`: its two pinches are 1.4 m apart, less than `TURN_HOLD` and half a wheelchair 1.1 m
+    long, so they are one stretch for it. The route is measured at spots `TURN_STEP` apart from where it starts, so up to
+    a step of each pinch lies beyond its last spot inside: the room between them is taken between where they end, not
+    between those spots, else the two were one stretch or two by where along the aisle the walker stood."""
+    planner = _chairs_planner()
+    way = planner._turn_way([Pose2D(x=x, y=0.0), Pose2D(x=-12.0, y=0.0)], 2.0 * 0.325 + WIDEST_BODY + PASS_GAP, 0.55)
+    assert len(way.narrows) == 1
+    narrow, width = way.narrows[0]
+    assert width == pytest.approx(1.0, abs=0.01)
+    assert x - 1.0 - TURN_STEP <= narrow.start <= x - 1.0 + TURN_STEP and x + 1.0 - TURN_STEP <= narrow.end <= x + 1.0 + TURN_STEP
