@@ -425,6 +425,96 @@ def _weigh_serial(base: np.ndarray, src: np.ndarray, dst: np.ndarray, s_edge: np
 
 
 @njit(cache=True, nogil=True)
+def _line_within(ax: float, ay: float, dx: float, dy: float, qx: float, qy: float, c: float) -> tuple[float, float]:
+    """The `t` where `(ax, ay) + t (dx, dy)` lies within `c` of the point `(qx, qy)`, as an interval (empty: lo > hi)."""
+    a = dx * dx + dy * dy
+    ex, ey = ax - qx, ay - qy
+    b = 2.0 * (dx * ex + dy * ey)
+    k = ex * ex + ey * ey - c * c
+    disc = b * b - 4.0 * a * k
+    if a <= 0.0 or disc <= 0.0:
+        return 1.0, 0.0
+    root = math.sqrt(disc)
+    return (-b - root) / (2.0 * a), (-b + root) / (2.0 * a)
+
+
+@njit(cache=True, nogil=True)
+def _clip_linear(lo: float, hi: float, alpha: float, beta: float, low: float, high: float) -> tuple[float, float]:
+    """`[lo, hi]` cut to the `t` where `low <= alpha + beta t <= high`."""
+    if abs(beta) <= 1e-15:
+        return (lo, hi) if low <= alpha <= high else (1.0, 0.0)
+    t0, t1 = (low - alpha) / beta, (high - alpha) / beta
+    if t0 > t1:
+        t0, t1 = t1, t0
+    return max(lo, t0), min(hi, t1)
+
+
+@njit(cache=True, parallel=True)
+def _within_lengths(p0: np.ndarray, p1: np.ndarray, c: float, A: np.ndarray, B: np.ndarray, lox: float, loy: float, h: float, mx: int, my: int, nx: int, keys: np.ndarray, start: np.ndarray, end: np.ndarray, items: np.ndarray, out: np.ndarray) -> None:
+    """Per segment `p0 -> p1` its length closer than `c` to a wall A->B (`SegIndex` cells): the union over the walls of
+    the stretch within `c` of each. A point's distance to a wall is convex along a line, so each stretch is one interval,
+    the hull of those within `c` of either end of the wall and of its side band."""
+    for i in prange(len(out)):
+        x0, y0 = p0[i, 0], p0[i, 1]
+        dx, dy = p1[i, 0] - x0, p1[i, 1] - y0
+        length = math.hypot(dx, dy)
+        out[i] = 0.0
+        if length <= 0.0:
+            continue
+        c0x = min(max(int(math.floor((min(x0, x0 + dx) - c - lox) / h)), 0), mx)
+        c0y = min(max(int(math.floor((min(y0, y0 + dy) - c - loy) / h)), 0), my)
+        c1x = min(max(int(math.floor((max(x0, x0 + dx) + c - lox) / h)), 0), mx)
+        c1y = min(max(int(math.floor((max(y0, y0 + dy) + c - loy) / h)), 0), my)
+        n = 0
+        for cy in range(c0y, c1y + 1):
+            for cx in range(c0x, c1x + 1):
+                key = cy * nx + cx
+                k = np.searchsorted(keys, key)
+                if k < len(keys) and keys[k] == key:
+                    n += end[k] - start[k]
+        if n == 0:
+            continue
+        spans = np.empty((n, 2))
+        m = 0
+        for cy in range(c0y, c1y + 1):
+            for cx in range(c0x, c1x + 1):
+                key = cy * nx + cx
+                k = np.searchsorted(keys, key)
+                if k >= len(keys) or keys[k] != key:
+                    continue
+                for q in range(start[k], end[k]):
+                    j = items[q]
+                    ax, ay, bx, by = A[j, 0], A[j, 1], B[j, 0], B[j, 1]
+                    lo, hi = _line_within(x0, y0, dx, dy, ax, ay, c)
+                    lo2, hi2 = _line_within(x0, y0, dx, dy, bx, by, c)
+                    if lo2 <= hi2:
+                        lo, hi = (lo2, hi2) if lo > hi else (min(lo, lo2), max(hi, hi2))
+                    wx, wy = bx - ax, by - ay
+                    wl = math.hypot(wx, wy)
+                    if wl > 0.0:
+                        ux, uy = wx / wl, wy / wl
+                        slo, shi = _clip_linear(-math.inf, math.inf, ux * (x0 - ax) + uy * (y0 - ay), ux * dx + uy * dy, 0.0, wl)
+                        slo, shi = _clip_linear(slo, shi, -uy * (x0 - ax) + ux * (y0 - ay), -uy * dx + ux * dy, -c, c)
+                        if slo <= shi:
+                            lo, hi = (slo, shi) if lo > hi else (min(lo, slo), max(hi, shi))
+                    lo, hi = max(lo, 0.0), min(hi, 1.0)
+                    if lo < hi:
+                        spans[m, 0], spans[m, 1] = lo, hi
+                        m += 1
+        if m == 0:
+            continue
+        order = np.argsort(spans[:m, 0])
+        total, reach = 0.0, -1.0
+        for r in order:
+            lo, hi = spans[r, 0], spans[r, 1]
+            if hi <= reach:
+                continue
+            total += hi - max(lo, reach)
+            reach = hi
+        out[i] = total * length
+
+
+@njit(cache=True, nogil=True)
 def _keeps(px: float, py: float, r: float, need: float, A: np.ndarray, B: np.ndarray, lox: float, loy: float, h: float, mx: int, my: int, nx: int, keys: np.ndarray, start: np.ndarray, end: np.ndarray, items: np.ndarray) -> bool:
     """Whether (px, py) keeps `need` (at most `r`) from every wall A->B: `SegIndex.point_clearance(p, r) >= need`, over
     the same cells of the index and with the same arithmetic (`mesh._pt_seg`)."""
@@ -593,13 +683,23 @@ class Router:
     length times the congestion at its ends and, with lanes (`set_lanes`), times `1 + lane_weight * wrong_side`: the
     share of the body walking on the far side of its corridor's centre. Steps are directed, a lane costing nothing one
     way and its full weight the other. The picked channel is funnelled through its passages, each narrowed to the side
-    of the walker's lane where its route crosses it there, so the taut path keeps the lane."""
+    of the walker's lane where its route crosses it there, so the taut path keeps the lane.
 
-    def __init__(self, mesh: Mesh, radius: float, comfort_radius: float, lanes: LaneField | None = None, lane_weight: float = 0.0) -> None:
+    With `fits` (a clearance above the radius), a router ranks routes by their length closer than `fits` to a wall first,
+    and by their price only among routes with as much of it (`_tight`): the fallback of walkers that plan at `fits` and
+    find no way that keeps it, so the way they take is the one with the least of it they do not fit, not the one a lane
+    or an object nearby makes a little cheaper."""
+
+    def __init__(self, mesh: Mesh, radius: float, comfort_radius: float, lanes: LaneField | None = None, lane_weight: float = 0.0, fits: float = 0.0) -> None:
         if 2 * radius > mesh.reach:
             raise ValueError("radius above the width cap of this mesh")
         self.mesh = mesh
         self.r = radius
+        self.fits = fits if fits > radius else 0.0
+        #: per step of the forward graph its length closer than `fits` to a wall, None without `fits`
+        self._tight: np.ndarray | None = None
+        #: what a metre of it costs under the current weights (`_narrowed`)
+        self._tight_scale = 0.0
         #: a funnelled route keeps the radius from the walls up to this: rounding (`VERIFY_EPS`) and the sag of its arcs
         #: round the corners it wraps, a share of the radius (`ARC_SAG`; above 5 mm from a radius of 0.52 m)
         self.slack = VERIFY_EPS + ARC_SAG * radius
@@ -733,7 +833,7 @@ class Router:
                 if not box:
                     out = np.empty(len(base))
                     (_weigh if here else _weigh_serial)(base, src, dst, s_edge, slow, t_order, out)
-                    box.append(out)
+                    box.append(self._narrowed(out, True))
                 return box[0]
 
         def build(gn: np.ndarray, gc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -839,6 +939,11 @@ class Router:
         order, indptr = _stable_order(src, 2 * N)
         src, dst, base = src[order], dst[order], base[order]
         t_order, t_indptr = _stable_order(dst, 2 * N)
+        self._tight = None
+        if self.fits > 0.0:
+            index = self._index
+            self._tight = np.empty(len(src))
+            _within_lengths(self._xy[src // 2], self._xy[dst // 2], self.fits, index.A, index.B, float(index.lo[0]), float(index.lo[1]), index.h, int(index.nmax[0]), int(index.nmax[1]), index.NX, index.keys, index.start, index.end, index.items, self._tight)
         self._topology = (src, dst, base, t_order)
         self._indptr, self._indices, self._comp = indptr, dst, np.repeat(comp, 2)
         self._t_indptr, self._t_indices = t_indptr, src[t_order]
@@ -859,11 +964,34 @@ class Router:
         else:
             hit = np.empty(len(base))
             _weigh(base, src, dst, self._n_edge, self._slow, t_order if transposed else np.zeros(0, np.int64), hit)
+        hit = self._narrowed(hit, transposed)
         if transposed:
             self._t_data = hit
         else:
             self._data = hit
         return hit
+
+    def _narrowed(self, weights: np.ndarray, transposed: bool) -> np.ndarray:
+        """`weights` (of the forward or the transposed graph) with each step's length closer than `fits` to a wall
+        (`_tight`) priced at the sum of all weights over `VERIFY_EPS`: a route with `VERIFY_EPS` less of it
+        costs less than any route with more, whatever their prices (a route's price is below the sum of all steps'), so
+        the search ranks routes by that length first and by price among equal ones. The weights as they are without."""
+        if not self._tightens():
+            return weights
+        assert self._topology is not None and self._tight is not None
+        narrow = self._tight[self._topology[3]] if transposed else self._tight
+        self._tight_scale = float(weights.sum()) / VERIFY_EPS
+        return weights + self._tight_scale * narrow
+
+    def _tightens(self) -> bool:
+        """Whether routes are ranked by their length closer than `fits` to a wall (`_narrowed`): some step has some."""
+        return self._tight is not None and bool(self._tight.any())
+
+    def _line_tight(self, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        """Per segment A->B its length closer than `fits` to a wall."""
+        index, out = self._index, np.empty(len(A))
+        _within_lengths(np.ascontiguousarray(A, dtype=np.float64), np.ascontiguousarray(B, dtype=np.float64), self.fits, index.A, index.B, float(index.lo[0]), float(index.lo[1]), index.h, int(index.nmax[0]), int(index.nmax[1]), index.NX, index.keys, index.start, index.end, index.items, out)
+        return out
 
     def _seg_clear(self, A: np.ndarray, B: np.ndarray, owner: np.ndarray, n_owner: int, pad: float) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, int, float] | None]:
         """Exact min wall distance per owner for path segments A->B (inf where nothing is within pad)."""
@@ -1507,7 +1635,9 @@ class Router:
             if not ok.all():
                 continue
             none = np.zeros(0, np.int64)
-            if try_line_of_sight and self._sight(s[None], g[None])[0]:
+            # a router that ranks by the length too close to the walls (`_tightens`) takes the sight line here only with
+            # none of it: with some, a way round may have less, which the search finds
+            if try_line_of_sight and self._sight(s[None], g[None])[0] and not (self._tightens() and self._line_tight(s[None], g[None])[0] > VERIFY_EPS):
                 out[k] = (np.array([s, g]), none)
                 continue
             if t[0] == t[1]:
@@ -1601,7 +1731,14 @@ class Router:
         first = nodes[np.arange(n), pick]
         euclid = np.hypot(*(starts - g).T)
 
-        cand = np.nonzero(ok & (~np.isfinite(reach) | (reach <= 1.5 * euclid + 1.0) | (ts == gt[0])))[0]
+        if self._tightens():
+            # the price of the best channel and its length too close to the walls are apart in `reach` up to
+            # `VERIFY_EPS` (`_narrowed`): a sight line with no more of that length than the channel, priced as above
+            tight = self._line_tight(starts, np.repeat(g[None], n, 0))
+            fair = np.isfinite(reach) & (tight <= reach / self._tight_scale + VERIFY_EPS)
+            cand = np.nonzero(ok & (~np.isfinite(reach) | (fair & (reach - self._tight_scale * tight <= 1.5 * euclid + 1.0)) | (ts == gt[0])))[0]
+        else:
+            cand = np.nonzero(ok & (~np.isfinite(reach) | (reach <= 1.5 * euclid + 1.0) | (ts == gt[0])))[0]
         if not verify:  # priced only: a route in sight of its goal funnels to the straight line anyway
             cand = cand[~np.isfinite(reach[cand]) | (ts[cand] == gt[0])]
         if len(cand):

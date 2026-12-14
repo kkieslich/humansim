@@ -211,7 +211,7 @@ class NoGo:
     router: Router
     meshed: set[tuple[float, ...]] = attrs.field(factory=set)
     blocked: np.ndarray = attrs.field(factory=lambda: np.zeros(0, np.int64))
-    routers: dict[tuple[float, bool], Router] = attrs.field(factory=dict)
+    routers: dict[tuple[float, bool, float], Router] = attrs.field(factory=dict)
     body: dict[float, Router] = attrs.field(factory=dict)
 
 
@@ -408,7 +408,7 @@ class NavMeshPlanner(GlobalPlanner):
 
         self._mesh: Mesh | None = None
         self._router: Router | None = None
-        self._routers: dict[tuple[float, bool], Router] = {}
+        self._routers: dict[tuple[float, bool, float], Router] = {}
         self._body_routers: dict[float, Router] = {}
         #: per agent the last target it had a route to (`_escape`)
         self._routed: dict[int, tuple[float, float]] = {}
@@ -638,8 +638,10 @@ class NavMeshPlanner(GlobalPlanner):
                 self._nogo_for(closed)
             for clearance in dict.fromkeys(self.clearance_for(r) for r in sorted(radii)):
                 self._router_for(clearance)
+                self._fallback(clearance)
                 if closed:
                     self._router_for(clearance, closed)
+                    self._fallback(clearance, closed)
             for body in dict.fromkeys(self.body_clearance(r) for r in sorted(radii)):
                 if body is not None:
                     self._body_router(body)
@@ -733,34 +735,47 @@ class NavMeshPlanner(GlobalPlanner):
         manner = self._manners.get(agent_id)
         return manner is None or not manner[0].active
 
-    def _router_for(self, clearance: float, closed: frozenset[str] = frozenset(), lanes: bool = True) -> Router:
+    def _router_for(self, clearance: float, closed: frozenset[str] = frozenset(), lanes: bool = True, fits: float = 0.0) -> Router:
         """The router that keeps `clearance` from the walls, built on first use; with `lanes` False one without lane
-        costs (`_keeps_lanes`), the same where the lanes have no weight."""
+        costs (`_keeps_lanes`), the same where the lanes have no weight. With `fits` (a clearance above `clearance`), one
+        that ranks routes by their length closer than `fits` to a wall first (`Router` `fits`)."""
         assert self._router is not None and self._mesh is not None
         field, weight = self._lanes()
         lanes = lanes or weight == 0.0
-        key = (max(clearance, self._inflation_radius), lanes)
+        radius = max(clearance, self._inflation_radius)
+        key = (radius, lanes, fits if fits > radius + 1e-9 else 0.0)
         if closed:
             nogo = self._nogo_for(closed)
-            if clearance <= self._inflation_radius + 1e-9 and lanes:
+            if clearance <= self._inflation_radius + 1e-9 and lanes and not key[2]:
                 return nogo.router
             if key not in nogo.routers:
-                nogo.routers[key] = Router(nogo.mesh, key[0], self._comfort_radius, field, weight if lanes else 0.0)
+                nogo.routers[key] = Router(nogo.mesh, key[0], self._comfort_radius, field, weight if lanes else 0.0, key[2])
                 if len(nogo.blocked):
                     nogo.routers[key].set_blocked(nogo.blocked)
                 if self._crowd is not None:
                     self._nogo_congestion(nogo)
             return nogo.routers[key]
-        if clearance <= self._inflation_radius + 1e-9 and lanes:
+        if clearance <= self._inflation_radius + 1e-9 and lanes and not key[2]:
             return self._router
         if key not in self._routers:
-            router = Router(self._mesh, key[0], self._comfort_radius, field, weight if lanes else 0.0)
+            router = Router(self._mesh, key[0], self._comfort_radius, field, weight if lanes else 0.0, key[2])
             if len(self._blocked_edges):
                 router.set_blocked(self._blocked_edges)
             if self._slowdown is not None:
                 router.set_congestion(self._slowdown)
             self._routers[key] = router
         return self._routers[key]
+
+    def _fallback(self, clearance: float, closed: frozenset[str] = frozenset(), lanes: bool = True) -> Router:
+        """The router of walkers that plan at `clearance` and find no route that keeps it: the inflation router
+        (`_base`) where `clearance` is no wider, else one at the inflation radius that takes the way with the least
+        length closer than `clearance` to a wall, where the walker does not fit as it plans (`_router_for` `fits`). The
+        bare inflation router picks among such ways by length and lanes alone: on office_1 the door way into the east
+        desks has about 5 m below a wheelchair's 1.2 m and the aisle between the desk rows 12-17 m, their prices within a
+        few per cent, so an object anywhere along either tipped wheelchairs from one to the other."""
+        if clearance <= self._inflation_radius + 1e-9:
+            return self._base(closed, lanes)
+        return self._router_for(self._inflation_radius, closed, lanes, clearance)
 
     def body_clearance(self, agent_radius: float) -> float | None:
         """The clearance of an agent's last resort route: its body radius (at least `MIN_BODY_RADIUS`) rounded down to
@@ -2190,7 +2205,7 @@ class NavMeshPlanner(GlobalPlanner):
             return
         still = self.still_robots()
         standing = {(rid, round(x, 2), round(y, 2), round(r, 2)) for rid, (x, y, r) in still.items()}
-        for key in [k for k in self._robot_routers if not set(k[2]) <= standing]:
+        for key in [k for k in self._robot_routers if not set(k[-1]) <= standing]:
             del self._robot_routers[key]
         present = {a.state.agent_id: a.state.pose for a in agents}
         for aid, robots in blocked.items():
@@ -2322,19 +2337,22 @@ class NavMeshPlanner(GlobalPlanner):
         """A route to `target` that keeps off `robots` (`_robot_router`), at the walker's clearance or else the inflation
         radius; None where every way runs into them."""
         radius = self._radius_of(agent_id)
-        for clearance in dict.fromkeys((self.clearance_for(radius), self._inflation_radius)):
-            route = self._plan_group(self._robot_router(clearance, robots, radius), [(agent_id, pos, target)]).get(agent_id)
+        fits = self.clearance_for(radius)
+        for clearance in dict.fromkeys((fits, self._inflation_radius)):
+            route = self._plan_group(self._robot_router(clearance, robots, radius, fits), [(agent_id, pos, target)]).get(agent_id)
             if route is not None and self._hit(np.array([(w.x, w.y) for w in route], dtype=np.float64), robots, radius) is None:
                 return route
         return None
 
-    def _robot_router(self, clearance: float, robots: Robots, radius: float) -> Router:
+    def _robot_router(self, clearance: float, robots: Robots, radius: float, fits: float = 0.0) -> Router:
         """A router keeping `clearance` on which every step across a mesh edge that passes within `radius` of the body of
         one of `robots` costs `ROUND_PENALTY` times its length (on top of the congestion weights), built on first use. A
         route avoids those edges wherever any other way exists; a step through them stays possible, so a walker is never
-        walled in by the coarse mesh (a route that still runs into a robot is dropped by `_plan_round`)."""
+        walled in by the coarse mesh (a route that still runs into a robot is dropped by `_plan_round`). Below the
+        walker's planning clearance `fits` it ranks routes by their length too narrow for it first, as `_fallback`."""
         assert self._mesh is not None
-        key = (clearance, round(radius, 2), tuple(sorted((rid, round(x, 2), round(y, 2), round(r, 2)) for rid, (x, y, r) in robots.items())))
+        narrow = fits if fits > clearance + 1e-9 else 0.0
+        key = (clearance, narrow, round(radius, 2), tuple(sorted((rid, round(x, 2), round(y, 2), round(r, 2)) for rid, (x, y, r) in robots.items())))
         hit = self._robot_routers.get(key)
         if hit is None:
             mesh = self._mesh
@@ -2343,7 +2361,7 @@ class NavMeshPlanner(GlobalPlanner):
             for x, y, r in robots.values():
                 near |= _pt_seg(np.array([x, y], dtype=np.float64), pa, pb)[0] <= r + radius
             penalty = np.where(near, ROUND_PENALTY, 1.0)
-            router = Router(mesh, clearance, self._comfort_radius, *self._lanes())
+            router = Router(mesh, clearance, self._comfort_radius, *self._lanes(), narrow)
             if len(self._blocked_edges):
                 router.set_blocked(self._blocked_edges)
             router.set_congestion(penalty if self._slowdown is None else self._slowdown * penalty)
@@ -2478,15 +2496,16 @@ class NavMeshPlanner(GlobalPlanner):
     def _plan_goal_steps(self, key: tuple[float, float, float, frozenset[str], bool], group: list[tuple[int, Pose2D, Pose2D]]) -> Steps[dict[int, list[Pose2D] | None]]:
         """The routes of one group of `_plan` (one target, clearance, closed halves and lane keeping): a planning step."""
         _, _, clearance, closed, lanes = key
-        base = self._base(closed, lanes)
         router = self._router_for(clearance, closed, lanes)
-        found = yield from self._plan_group_steps(router, group, base)
-        if router is not base:
-            # no route keeps the margin (a door narrower than the agent's comfort): the bare inflation radius
+        fallback = self._fallback(clearance, closed, lanes)
+        found = yield from self._plan_group_steps(router, group, fallback)
+        if router is not self._base(closed, lanes):
+            # no route keeps the margin (a door narrower than the agent's comfort): the inflation radius, by the way with
+            # the least of it below the margin (`_fallback`)
             missing = [entry for entry in group if found.get(entry[0]) is None]
             self._lost.update(entry[0] for entry in missing)
             if missing:
-                found.update((yield from self._plan_group_steps(base, missing, base)))
+                found.update((yield from self._plan_group_steps(fallback, missing, fallback)))
         # the escapes of the agents left without a route search side by side
         lost = [entry for entry in group if found.get(entry[0]) is None]
         if lost:
@@ -2589,7 +2608,8 @@ class NavMeshPlanner(GlobalPlanner):
             return None
         out = Pose2D(x=float(pts[back, 0]), y=float(pts[back, 1]))
         entry = [(agent_id, out, target)]
-        rest = (yield from self._plan_group_steps(self._router_for(clearance, closed, lanes), entry, base)).get(agent_id) or (yield from self._plan_group_steps(base, entry, base)).get(agent_id)
+        fallback = self._fallback(clearance, closed, lanes)
+        rest = (yield from self._plan_group_steps(self._router_for(clearance, closed, lanes), entry, fallback)).get(agent_id) or (yield from self._plan_group_steps(fallback, entry, fallback)).get(agent_id)
         if rest is None:
             return None
         head = [Pose2D(x=float(x), y=float(y)) for x, y in line[1 : int(np.searchsorted(along, at[back]))]]
