@@ -2225,17 +2225,27 @@ class NavMeshPlanner(GlobalPlanner):
 
     def _class_slowdown(self, closed: frozenset[str], klass: tuple[float, bool]) -> np.ndarray | None:
         """The slowdown per edge of the mesh of the halves `closed` for walkers of the body class `klass`: on the edges
-        where walkers of that class walked, the time they took there over the time at their own speed (the sums of
-        `Paces`, at most `CONGESTION_CAP`; a class that stood there takes `CONGESTION_CAP`), where that is above the
-        crowd's density slowdown (`_slowdown_at`); the density slowdown everywhere else. None where neither exists."""
+        where walkers of that class walked, how much longer they took there than they take on all the floor they walked
+        (the ratio of the sums of `Paces` on the edge over that over every edge, at least 1 and at most
+        `CONGESTION_CAP`; a class that stood there takes `CONGESTION_CAP`), where that is above the crowd's density
+        slowdown (`_slowdown_at`); the density slowdown everywhere else. None where neither exists.
+
+        Relative to the class's own pace: walkers make good about a quarter less than the speed they want wherever they
+        walk (they sway, turn, give way, and the distance since the last update is a chord of their path), on open
+        corridor floor as in an aisle. Taken as it is, that priced every edge a class had walked a quarter above those it
+        had not, which the density prices at free flow, and sent its routes onto the floor no one of its class had
+        walked: on the L-bend smoke corridor long-cane users walked 2.8 m further and arrived 7.6 s later, wheelchair
+        users 5.7 s later. Against its own pace an edge costs more only where the class is slower than it usually is, as
+        wheelchairs in a 1 m aisle between office chairs."""
         paces, density = (self._paces, self._slowdown) if not closed else (self._nogo[closed].paces, self._nogo[closed].slowdown)
         wanted, kept = paces.wanted.get(klass), paces.kept.get(klass)
         if wanted is None or kept is None:
             return density
         seen = wanted > 0.0
+        usual = float(wanted.sum() / kept.sum()) if kept.sum() > 0.0 else 1.0
         took = np.full(len(wanted), CONGESTION_CAP)
         moved = seen & (kept > 0.0)
-        took[moved] = np.clip(wanted[moved] / kept[moved], 1.0, CONGESTION_CAP)
+        took[moved] = np.clip(wanted[moved] / kept[moved] / max(usual, 1.0), 1.0, CONGESTION_CAP)
         slow = np.ones(len(wanted)) if density is None else np.array(density, dtype=np.float64)
         slow[seen] = np.maximum(slow[seen], took[seen])
         return slow

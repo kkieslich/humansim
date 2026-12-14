@@ -53,12 +53,16 @@ def _go(agents: list[BaseAgent], target: tuple[float, float]) -> dict[int, HighL
     return {a.state.agent_id: HighLevelCommand(agent_id=a.state.agent_id, type=CommandType.NAVIGATE, target_pose=Pose2D(x=target[0], y=target[1]), desired_velocity=1.0) for a in agents}
 
 
-def _observe(planner: NavMeshPlanner, agent_factory: Callable[..., BaseAgent], *, chair_speed: float, adult_speed: float) -> None:
+def _observe(planner: NavMeshPlanner, agent_factory: Callable[..., BaseAgent], *, chair_speed: float, adult_speed: float, hall_speed: float = 1.0) -> None:
     """Wheelchairs and adults walk the straight corridor east, the wheelchairs at `chair_speed`, the adults at
-    `adult_speed`; every call is a congestion update."""
+    `adult_speed`, and as many of each cross the west hall at `hall_speed`, what they make good elsewhere; every call is
+    a congestion update."""
     xs = np.arange(-4.75, 5.0, 0.5)
     chairs = [_walker(agent_factory, 100 + k, float(x), -0.2, chair=True, speed=chair_speed) for k, x in enumerate(xs)]
     adults = [_walker(agent_factory, 200 + k, float(x), 0.2, chair=False, speed=adult_speed) for k, x in enumerate(xs)]
+    hall = np.linspace(-14.0, -7.0, len(xs))
+    chairs += [_walker(agent_factory, 300 + k, float(x), -3.0, chair=True, speed=hall_speed) for k, x in enumerate(hall)]
+    adults += [_walker(agent_factory, 400 + k, float(x), 3.0, chair=False, speed=hall_speed) for k, x in enumerate(hall)]
     for _ in range(4):
         planner.compute(chairs + adults, _go(chairs + adults, (12.0, 0.0)))
         for agent in chairs + adults:
@@ -94,10 +98,24 @@ def test_a_way_no_walker_of_the_class_walked_keeps_the_crowds_density_price(agen
     assert seen.any() and not seen.all()
     assert np.array_equal(paced[~seen], planner._slowdown[~seen])
     assert (paced[seen] >= planner._slowdown[seen]).all()
-    assert paced[seen].max() == pytest.approx(5.0)  # 1.0 m/s wanted, 0.2 kept
+    usual = planner._paces.wanted[chair].sum() / planner._paces.kept[chair].sum()  # the class's pace over all it walked
+    assert paced[seen].max() == pytest.approx(5.0 / usual)  # 1.0 m/s wanted, 0.2 kept in the corridor
     # a class that walked at its own speed is priced by the density alone
     adult = (planner.clearance_for(0.25), False)
     assert np.array_equal(planner._class_slowdown(frozenset(), adult), planner._slowdown)
+
+
+def test_a_class_as_slow_everywhere_it_walked_is_priced_by_the_density_and_keeps_its_way(agent_factory: Callable[..., BaseAgent]) -> None:
+    """Walkers make good less than the speed they want wherever they walk: a class that kept 0.75 of it in the corridor
+    and in the hall alike is no slower in the corridor than it usually is, so the floor it walked costs no more than the
+    floor it did not, and its next walker keeps the short way (the smoke corridors: priced above the unwalked floor, the
+    walked floor sent wheelchair and long-cane users onto longer ways)."""
+    planner = _planner()
+    _observe(planner, agent_factory, chair_speed=0.75, adult_speed=0.75, hall_speed=0.75)
+    chair = (planner.clearance_for(0.325), True)
+    assert planner._paces.wanted[chair].any()
+    assert np.array_equal(planner._class_slowdown(frozenset(), chair), planner._slowdown)
+    assert abs(_route_y(planner, agent_factory, chair=True)) < HALF
 
 
 def test_a_planner_that_forgot_its_crowd_forgets_the_paces(agent_factory: Callable[..., BaseAgent]) -> None:
