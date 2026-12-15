@@ -561,3 +561,28 @@ def test_one_getting_up_beside_an_aisle_waits_for_a_wheelchair_already_in_it(age
     assert command is None or (command.hold is None and not command.back), f"wheelchair held at {command.hold}, back {command.back}"
     hold = _hold(planner, 2)
     assert hold is not None and math.hypot(hold[0] - 0.0, hold[1] - 0.95) < 0.05, f"adult held at {hold}"
+
+
+def test_one_waiting_stands_clear_of_the_way_out_of_one_that_turns_as_it_comes_out(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A stretch 0.93 m wide and 2 m long (x -2..0) opens into a hall. One comes through it east and turns north-east out
+    of the mouth for (4, 2); one coming down from the north to go west through it waits for it. The spot beside its own
+    line on its lane side lies on the way the first takes out of the stretch (office_1 seed 305: a wheelchair turning
+    south-east out of a 0.93 m stretch onto the adult waiting there, and both stood). It waits clear of that way by both
+    bodies and `PASS_GAP`."""
+    h = 0.465
+    outline = [(-15.0, -5.0), (-2.0, -5.0), (-2.0, -h), (0.0, -h), (0.0, -5.0), (10.0, -5.0), (10.0, 5.0), (0.0, 5.0), (0.0, h), (-2.0, h), (-2.0, 5.0), (-15.0, 5.0)]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls(list(zip(outline, outline[1:] + outline[:1], strict=True)))
+    planner.set_timing(0.05, 8.0)
+    inside = _walker(agent_factory, 1, -8.0)
+    targets = _go({1: (4.0, 2.0), 2: WEST})
+    planner.compute([inside], _go({1: (4.0, 2.0)}))
+    inside.state.pose.x = -1.0
+    waiting = _walker(agent_factory, 2, 0.8, 4.0)
+    waiting.state.pose.theta = -math.pi / 2.0
+    planner.compute([inside, waiting], targets)
+    assert _hold(planner, 1) is None
+    hold = _hold(planner, 2)
+    assert hold is not None
+    gap = _off(hold, planner._path_cache[1][2])
+    assert gap >= 0.25 + 0.25 + PASS_GAP, f"waits at ({hold[0]:.2f}, {hold[1]:.2f}), {gap:.2f} m from the way out"

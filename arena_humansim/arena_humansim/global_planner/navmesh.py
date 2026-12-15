@@ -1952,7 +1952,10 @@ class NavMeshPlanner(GlobalPlanner):
             elif aid in aside:
                 x, y, ux, uy = self._way_at(way, 0.0)
             else:
-                x, y, ux, uy = self._wait_spot(way, narrow, width, radius, place[aid])
+                # the ones it waits for: those coming the other way that it cannot pass in the stretch, or (one held for
+                # its end's turn behind one of its end that cannot) all coming the other way in the passage
+                awaited = against[aid] or [o for o in passages[root(aid)] if way_of[o] != way_of[aid]]
+                x, y, ux, uy = self._wait_spot(way, narrow, width, radius, place[aid], [way_out(o)[:2] for o in awaited])
                 if aid in goals:
                     goals[aid] = Pose2D(x=x, y=y, theta=goals[aid].theta)
             self._commands[aid] = PassageCommand(hold=(x, y, ux, uy), back=aid in back)
@@ -2046,15 +2049,19 @@ class NavMeshPlanner(GlobalPlanner):
         room = self._cast(np.repeat(here[None], len(across), 0), across, radius + need) - radius
         return bool(room.max() >= need - VERIFY_EPS)
 
-    def _wait_spot(self, way: TurnWay, narrow: Narrow, width: float, radius: float, place: int) -> tuple[float, float, float, float]:
+    def _wait_spot(self, way: TurnWay, narrow: Narrow, width: float, radius: float, place: int, ways: Sequence[tuple[np.ndarray, float]] = ()) -> tuple[float, float, float, float]:
         """Where a walker waits for its turn, `place` walkers from the mouth: `TURN_HOLD` and one body plus `PASS_GAP`
         per walker ahead of it before the stretch, beside the line through the mouth on the lane side (the other side, or
         clamped inside the room walls when the queue exceeds the room depth), and the route's direction there.
 
         Beside the line, so that the walker it waits for passes it on its way out: a spot its body fits in and gets to
-        from the line. Where neither side has one (a doorway, a pinch between furniture) it waits further back along its
-        route, one place at a time up to `LINE_UP` before the stretch, at the first spot beside the line; only where there
-        is none within that does it wait on the line."""
+        from the line, and that keeps its body clear of the way out of each walker it waits for (`ways`: each one's route
+        out of the stretch and on, `_way_out`, and its radius) by `PASS_GAP`. Beside its own line is not enough: one that
+        comes out and turns (a wheelchair turning south-east out of a door onto the spot beside the line of one that
+        waits to go west) runs into it, and both stand. Where neither side has such a spot (a doorway, a pinch between
+        furniture) it waits further back along its route, one place at a time up to `LINE_UP` before the stretch, at the
+        first spot beside the line; where there is none within that, at the first spot beside the line its body fits in
+        though in a way out, and only where there is none of those either does it wait on the line."""
         assert self._router is not None
         step = 2.0 * radius + PASS_GAP
         raw_arc = narrow.start - TURN_HOLD - place * step
@@ -2074,6 +2081,7 @@ class NavMeshPlanner(GlobalPlanner):
         if abs(clamped - raw_arc) > 1e-6:
             arcs.append((clamped, True))
 
+        fallback: tuple[float, float, float, float] | None = None
         for arc, folded in arcs:
             x, y, ux, uy = self._way_at(way, arc)
             here = np.array([x, y])
@@ -2092,10 +2100,20 @@ class NavMeshPlanner(GlobalPlanner):
             n = len(spots)
             reach = self._router._seg_clear(np.repeat(here[None], n, 0), spots, np.arange(n), n, need)[0] >= need - VERIFY_EPS if clear_here else np.zeros(n, dtype=bool)
             fits = (self._router.clearance(spots) >= need) & reach
-            for spot, ok in zip(spots, fits.tolist(), strict=True):
-                if ok:
-                    return float(spot[0]), float(spot[1]), ux, uy
+            if not fits.any():
+                continue
+            clear = fits.copy()
+            for out, other in ways:
+                clear &= _pt_seg(spots[:, None], out[None, :-1], out[None, 1:])[0].min(axis=1) >= radius + other + PASS_GAP
+            if clear.any():
+                spot = spots[int(np.argmax(clear))]
+                return float(spot[0]), float(spot[1]), ux, uy
+            if fallback is None:
+                spot = spots[int(np.argmax(fits))]
+                fallback = (float(spot[0]), float(spot[1]), ux, uy)
 
+        if fallback is not None:
+            return fallback
         x, y, ux, uy = self._way_at(way, max(raw_arc, 0.0))
         return x, y, ux, uy
 
