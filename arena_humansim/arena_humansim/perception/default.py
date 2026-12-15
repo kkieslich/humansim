@@ -367,7 +367,8 @@ def _cane_rows(pool: AgentPool, n: int) -> np.ndarray:
 
 def _cane_pairs(pool: AgentPool, positions: np.ndarray, row: np.ndarray, col: np.ndarray, n: int, occluder: Occluder | None) -> np.ndarray:
     """Keep mask over candidate (row, col) pairs: whether row touches col with the cane (a disc reaching into the rectangle
-    cane_reach ahead by cane_width across). Walls block it for people with vision_occlusion; robot_blind people sense no robot."""
+    cane_reach ahead by cane_width across) or, for another person, with its body (the two discs touch). Walls block it for people with
+    vision_occlusion; robot_blind people sense no robot."""
     dx = positions[col, 0] - positions[row, 0]
     dy = positions[col, 1] - positions[row, 1]
     is_robot = pool.kind[col] == KIND_ROBOT
@@ -379,7 +380,8 @@ def _cane_pairs(pool: AgentPool, positions: np.ndarray, row: np.ndarray, col: np
     gap_x = np.maximum(np.maximum(-ahead, ahead - reach), 0.0)
     gap_y = np.maximum(across - 0.5 * pool.cane_width[row], 0.0)
     radius = pool.agent_radius[col]
-    sensed = (reach > 0.0) & (gap_x * gap_x + gap_y * gap_y <= radius * radius)
+    body = ~is_robot & (dx * dx + dy * dy <= (pool.agent_radius[row] + radius) ** 2)
+    sensed = (reach > 0.0) & ((gap_x * gap_x + gap_y * gap_y <= radius * radius) | body)
     sensed &= (row != col) & ~(pool.robot_blind[row] & is_robot)
     if occluder is not None:
         los = np.flatnonzero(sensed & pool.vision_occlusion[row])

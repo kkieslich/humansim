@@ -58,6 +58,25 @@ _OCCLUSION_MAX_GAP = 2.0
 _WALL_QUERY_CAPACITY = 64
 
 
+def _aware_in_touch(pool: AgentPool, n: int, pair_obs: np.ndarray, pair_nbr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The perceived pairs, made mutual where a long-cane user is in touch with someone: whom its cane or body touches
+    (it perceives them, `perception.default._cane_pairs`) perceives it in turn, where and how fast it walks, as a seen
+    neighbour. Inferred from R10 (plans/CANE_ENCOUNTERS.md): people in touch speak, and a voice at that range is well
+    localised (Lessard et al. 1998). It lasts while they are in touch (the cane's reach and the bodies): from there on
+    the two avoid each other as any two walkers who see each other, each by its share."""
+    cane = (pool.vision_range[:n] <= 0.0) & (pool.cane_reach[:n] > 0.0) & (pool.kind[:n] != KIND_ROBOT)
+    touch = cane[pair_obs] & (pool.kind[pair_nbr] != KIND_ROBOT)
+    if not np.any(touch):
+        return pair_obs, pair_nbr
+    seen = np.sort(pair_obs.astype(np.int64) * n + pair_nbr)
+    back = pair_nbr[touch].astype(np.int64) * n + pair_obs[touch]
+    at = np.minimum(np.searchsorted(seen, back), len(seen) - 1)
+    new = seen[at] != back
+    if not np.any(new):
+        return pair_obs, pair_nbr
+    return np.concatenate([pair_obs, pair_nbr[touch][new].astype(pair_obs.dtype)]), np.concatenate([pair_nbr, pair_obs[touch][new].astype(pair_nbr.dtype)])
+
+
 def _resize_1d(arr: np.ndarray, new_capacity: int, old_capacity: int) -> np.ndarray:
     out = np.zeros(new_capacity, dtype=arr.dtype)
     out[:old_capacity] = arr[:old_capacity]
@@ -489,6 +508,7 @@ class SFMPlanner(LocalPlanner):
         if len(indices) > 0:
             pair_obs = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr))
             pair_nbr = indices
+            pair_obs, pair_nbr = _aware_in_touch(pool, n, pair_obs, pair_nbr)
 
             offsets = pool.axial_offset[:n]
             if np.any(offsets > 0.0):
@@ -550,7 +570,8 @@ class SFMPlanner(LocalPlanner):
                 # a neighbour ahead that walks towards one: a sideways push to one's preferred side. Each of two who see
                 # each other steps aside by its share; a long-cane user (no sight: it senses others by its cane alone)
                 # that does not sense this walker keeps its line and takes no share, so this walker, who sees it, steps
-                # aside for both. The push of the bodies stays as it is. One that moves only along its heading steps aside
+                # aside for both. Once they touch, they are aware of each other (`_aware_in_touch`) and each takes its
+                # share. The push of the bodies stays as it is. One that moves only along its heading steps aside
                 # by turning: it keeps its share, as a turn across the stream is no step aside.
                 blind_nbr = (pool.vision_range[pair_nbr] <= 0.0) & (pool.vision_range[pair_obs] > 0.0) & ~nbr_is_robot & self._sidesteps[:n][pair_obs]
                 if np.any(blind_nbr):
