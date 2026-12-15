@@ -32,9 +32,14 @@ DIRECT_RANGE = 3.0
 #: forth or slipped past by others is none, and reaching the next waypoint or a new route is no reset either.
 STALL_M = 0.3
 #: A stalled agent plans anew with the passage it is stuck in priced up, for it alone: the stretch of its route this far
-#: ahead of it [m] (its own body length and about one body of a walker it faces), priced at the slowdown it met there
-#: (its desired speed over `STALL_M` per `stall_time`, at least `STUCK_FACTOR_MIN`). It remembers every passage it stalled
+#: ahead of it [m] (its own body length and about one body of a walker it faces). It remembers every passage it stalled
 #: in until it advances `STALL_M` along its route again (`_stuck`), so a later stall cannot send it back into one it left.
+#: They are priced at the wait it met in them: their length and what the agent walks at its desired speed in the time it
+#: has stood since it last advanced (`stall_time` per stall; a jam that held it that long is taken to hold it about as
+#: long again), as a factor on `STUCK_AHEAD`, at least `STUCK_FACTOR_MIN`. So a way round wins where it is shorter than
+#: that wait, and longer ones as the agent keeps standing. Priced at the stalled pace instead (its desired speed over
+#: `STALL_M` per `stall_time`, about 27 times for a wheelchair) any way round up to 40 m won after one stall, also after
+#: a standoff that was over in seconds.
 STUCK_AHEAD, STUCK_FACTOR_MIN = 1.5, 2.0
 #: Legs of a route around its last passed waypoint that an agent's position is projected onto (`route_progress`)
 PROGRESS_LEGS = 5
@@ -368,10 +373,11 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         """The walkers whose own progress along their routes (`route_progress`, on the route each followed since the last
         `compute`) stayed under `STALL_M` for `stall_time` seconds (0: never): stuck in a jam, head-on with others or
         against a wall. Each plans anew with the passage it is stuck in priced up for it alone (`_stuck`): the stretch of
-        its route `STUCK_AHEAD` ahead, at the slowdown it met there. The passages a walker stalled in add up, and all of
+        its route `STUCK_AHEAD` ahead, at the wait it met there. The passages a walker stalled in add up, and all of
         them stay priced in its plans until it advances `STALL_M` along its route again: a replan cannot send it back
-        into the passage it just left. A walker held for its turn at a narrow passage (`_waiting`) and one at its target
-        start counting afresh (one at its target forgets its passages; one held keeps them); one with no route counts
+        into the passage it just left; each stall adds `stall_time` to the wait all of them are priced at. A walker held
+        for its turn at a narrow passage (`_waiting`) and one at its target start counting afresh (one at its target
+        forgets its passages; one held keeps them); one with no route counts
         its progress towards its target. Passing a waypoint, a new route and a new target are no reset: the progress is
         measured on the route the walker followed, so a walker following a moving target stalls as any other. Counts
         this `compute` as one tick."""
@@ -425,8 +431,9 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
                 stretch = np.vstack([here, here + way * min(1.0, STUCK_AHEAD / max(float(np.hypot(*way)), 1e-9))])
             cmd = commands.get(aid)
             speed = float(cmd.desired_velocity) if isinstance(cmd, HighLevelCommand) and cmd.desired_velocity > 0.0 else 1.3
-            passages = self._stuck[aid][0] if aid in self._stuck else []
-            self._stuck[aid] = ([*passages, (stretch, max(STUCK_FACTOR_MIN, speed * self._stall_time / STALL_M))], speed)
+            passages = [passage for passage, _ in self._stuck[aid][0]] if aid in self._stuck else []
+            factor = max(STUCK_FACTOR_MIN, 1.0 + speed * (len(passages) + 1) * self._stall_time / STUCK_AHEAD)
+            self._stuck[aid] = ([(passage, factor) for passage in [*passages, stretch]], speed)
         return out
 
     def _waiting(self, agent_id: int) -> bool:

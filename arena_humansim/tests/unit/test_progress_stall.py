@@ -16,7 +16,7 @@ from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import KINEMATICS, SampledLocomotion
 from arena_humansim.global_planner import STALL_M, STUCK_AHEAD, PassageCommand, route_ahead, route_progress
 from arena_humansim.global_planner.navmesh import NavMeshPlanner, _turn_to
-from arena_humansim.utils.types import Pose2D
+from arena_humansim.utils.types import CommandType, HighLevelCommand, Pose2D
 
 #: a 20 x 6 m hall with a 2 x 2 m pillar north of its middle: the gap south of it (2.5 m) is the short way along y = 2,
 #: the gap north of it (1.5 m) the other way
@@ -47,7 +47,10 @@ def test_the_stuck_stretch_runs_stuck_ahead_along_the_route_from_the_walker() ->
     assert float(np.hypot(*np.diff(stretch, axis=0).T).sum()) == pytest.approx(STUCK_AHEAD)
 
 
-def _planner(stall_time: float = 2.0, call: float = 0.25) -> NavMeshPlanner:
+def _planner(stall_time: float = 8.0, call: float = 1.0) -> NavMeshPlanner:
+    """The hall with its pillar, at the default `stall_time` and a call a second (8 calls a stall): a stall prices its
+    passage by the wait it met, and at a shorter stall time that wait (2 s: 2.6 m) is less than the 3 m way round the
+    pillar."""
     planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6)
     planner.set_walls(HALL + PILLAR)
     planner.set_timing(call, stall_time)
@@ -73,7 +76,7 @@ def test_a_walker_jostled_sideways_stalls_though_it_moves_and_one_that_creeps_on
     cmds = commands_factory(agent_ids=[1], target=(18.0, 1.0))
     jostled = agent_factory(agent_id=1, x=3.0, y=1.0)
     spots = [(3.0, 1.0 + 0.4 * (k % 2)) for k in range(20)]
-    assert _stall_calls(_planner(), jostled, cmds, spots) == 9  # the first call starts counting, 8 calls of 0.25 s later
+    assert _stall_calls(_planner(), jostled, cmds, spots) == 9  # the first call starts counting, 8 calls of 1 s later
     creeping = agent_factory(agent_id=1, x=3.0, y=1.0)
     per_call = 1.1 * STALL_M / 8
     spots = [(3.0 + per_call * k, 1.0 + 0.4 * (k % 2)) for k in range(40)]
@@ -236,3 +239,28 @@ def test_a_stuck_wheelchair_leaves_its_route_though_it_turns_round(agent_factory
         planner.compute([agent], cmds)
     assert planner.stall_replans == {1: 1}
     assert _side(planner.get_cached_paths()[1]) == "N"
+
+
+@pytest.mark.parametrize(("top", "round_it"), [(4.5, True), (15.0, False)])
+def test_a_stalled_walker_goes_round_only_where_that_is_shorter_than_the_wait_it_met(top: float, round_it: bool, agent_factory: Callable[..., BaseAgent]) -> None:
+    """The hall of `HALL` with the pillar reaching north to `top` and the hall 1.5 m beyond it: the way north of it is
+    about 3 m longer than the gap south of it (`top` 4.5) or about 20 m (15.0). A walker at a wheelchair's pace (1.0 m/s)
+    stands before the gap `stall_time` (8 s, the default): the gap costs it the wait it met, about 8 m of walking. It goes
+    round where that is shorter, and keeps the gap where the way round is longer; priced at the stalled pace (27 times
+    the stretch) the gap cost it 40 m, and any way round up to that long won (office_1 seed 308 went 30 m round after a
+    standoff)."""
+    hall = [((0.0, 0.0), (20.0, 0.0)), ((20.0, 0.0), (20.0, top + 1.5)), ((20.0, top + 1.5), (0.0, top + 1.5)), ((0.0, top + 1.5), (0.0, 0.0))]
+    pillar = [((9.0, 2.5), (11.0, 2.5)), ((11.0, 2.5), (11.0, top)), ((11.0, top), (9.0, top)), ((9.0, top), (9.0, 2.5))]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6)
+    planner.set_walls(hall + pillar)
+    planner.set_timing(0.25, 8.0)
+    agent = agent_factory(agent_id=1, x=7.5, y=2.0)
+    cmds = {1: HighLevelCommand(agent_id=1, type=CommandType.NAVIGATE, target_pose=Pose2D(x=17.0, y=2.0), desired_velocity=1.0)}
+    planner.compute([agent], cmds)
+    assert _side(planner.get_cached_paths()[1]) == "S"
+    for _ in range(40):
+        planner.compute([agent], cmds)
+        if planner.stall_replans:
+            break
+    assert planner.stall_replans == {1: 1}
+    assert (_side(planner.get_cached_paths()[1]) == "N") is round_it
