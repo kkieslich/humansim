@@ -34,7 +34,8 @@ STALL_M = 0.3
 #: A stalled agent plans anew with the passage it is stuck in priced up, for it alone: the stretch of its route this far
 #: ahead of it [m] (its own body length and about one body of a walker it faces), priced at the slowdown it met there
 #: (its desired speed over `STALL_M` per `stall_time`, at least `STUCK_FACTOR_MIN`). It remembers every passage it stalled
-#: in until it advances `STALL_M` along its route again (`_stuck`), so a later stall cannot send it back into one it left.
+#: in until it advances `STALL_M` along its route again (`_stuck`), so a later stall cannot send it back into one it left;
+#: a long-cane user until it has got past it (`_forget_passed`).
 STUCK_AHEAD, STUCK_FACTOR_MIN = 1.5, 2.0
 #: Legs of a route around its last passed waypoint that an agent's position is projected onto (`route_progress`)
 PROGRESS_LEGS = 5
@@ -196,7 +197,8 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         #: per walker its progress along its route (`_stalled`): where it was at the last `compute`, its odometer, and the
         #: odometer and tick it last advanced `STALL_M` from
         self._progress: dict[int, tuple[float, float, float, float, int]] = {}
-        #: per walker that stalled and has not advanced `STALL_M` along its route since: every stretch of route ahead it
+        #: per walker that stalled and has not advanced `STALL_M` along its route since (a long-cane user: not got past where it
+        #: stalled, `_forget_passed`): every stretch of route ahead it
         #: stalled in, each with the factor its plans price that passage up by (`_plan` of a planner that can price it),
         #: and its desired speed [m/s]
         self._stuck: dict[int, tuple[list[tuple[np.ndarray, float]], float]] = {}
@@ -372,7 +374,8 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         `compute`) stayed under `STALL_M` for `stall_time` seconds (0: never): stuck in a jam, head-on with others or
         against a wall. Each plans anew with the passage it is stuck in priced up for it alone (`_stuck`): the stretch of
         its route `STUCK_AHEAD` ahead, at the slowdown it met there. The passages a walker stalled in add up, and all of
-        them stay priced in its plans until it advances `STALL_M` along its route again: a replan cannot send it back
+        them stay priced in its plans until it advances `STALL_M` along its route again (a long-cane user: until it has got
+        past them, `_forget_passed`): a replan cannot send it back
         into the passage it just left. A walker held for its turn at a narrow passage (`_waiting`), one the local planner
         holds still for a robot in its path (`_halted_for_robot`) and one at its target start counting afresh (one at its
         target forgets its passages; one held keeps them); one with no route counts
@@ -413,7 +416,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             odometer, anchor, since = entry[2] + step, entry[3], entry[4]
             if odometer - anchor >= STALL_M:
                 anchor, since = odometer, self._tick
-                self._stuck.pop(aid, None)
+                self._forget_passed(aid, pos, target)
             elif self._tick - since >= window:
                 anchor, since = odometer, self._tick
                 out.add(aid)
@@ -432,6 +435,37 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             passages = self._stuck[aid][0] if aid in self._stuck else []
             self._stuck[aid] = ([*passages, (stretch, max(STUCK_FACTOR_MIN, speed * self._stall_time / STALL_M))], speed)
         return out
+
+    def _forget_passed(self, agent_id: int, pos: Pose2D, target: Pose2D) -> None:
+        """A walker that advanced along its route again forgets the passages it stalled in. A long-cane user (no sight: it
+        knows of the way round the other side of a pillar only what it met there) forgets only those it has got past: it
+        is nearer its target than the far end of the stretch it stalled in. The way round the other side is progress
+        along its new route too, and forgetting the side it stalled on there, then stalling on the other side, it priced
+        only that one and went back to the first: it swung from one side to the other at each stall, with nothing new
+        learnt about either. Remembering both, its next plan keeps the side it is on until it learns more there."""
+        entry = self._stuck.get(agent_id)
+        if entry is None:
+            return
+        if not self._touch_only(agent_id):
+            del self._stuck[agent_id]
+            return
+        left = math.hypot(target.x - pos.x, target.y - pos.y)
+        kept = [(stretch, factor) for stretch, factor in entry[0] if math.hypot(target.x - float(stretch[-1, 0]), target.y - float(stretch[-1, 1])) <= left]
+        if kept:
+            self._stuck[agent_id] = (kept, entry[1])
+        else:
+            del self._stuck[agent_id]
+
+    def _touch_only(self, agent_id: int) -> bool:
+        """Whether the agent is a long-cane user: no sight, it knows of others and of the way ahead only by its cane."""
+        pool = self._agent_pool
+        if pool is None:
+            return False
+        try:
+            i = pool.idx(agent_id)
+        except KeyError:
+            return False
+        return bool(pool.vision_range[i] <= 0.0 and pool.cane_reach[i] > 0.0)
 
     def _waiting(self, agent_id: int) -> bool:
         """Whether the agent waits on purpose (held for its turn at a narrow passage): no stall. None does here."""
