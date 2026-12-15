@@ -1032,8 +1032,8 @@ class NavMeshPlanner(GlobalPlanner):
 
     def _priced_costs(self, router: Router, agent_id: int, routes: list[np.ndarray]) -> list[float]:
         """What each route costs a walker that stalled [m]: its `path_cost`, and the stretches of it within `router`'s
-        radius of a passage it got stuck in (`_stuck`) at that passage's factor: with the wait it met there, as its plans
-        price them (`_stuck_edges`)."""
+        radius of a passage it got stuck in (`_stuck`) at that passage's factor: walked at the stalled pace there, as
+        its plans price them (`_stuck_edges`)."""
         costs = self.path_costs([[Pose2D(x=float(x), y=float(y)) for x, y in route] for route in routes])
         a, b, factor = _passage_legs(self._stuck[agent_id][0])
         for k, route in enumerate(routes):
