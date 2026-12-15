@@ -566,7 +566,7 @@ class SFMPlanner(LocalPlanner):
                 pair_forces = pair_forces + (magnitudes * bias * oncoming)[:, None] * side
             np.add.at(f_rep, pair_obs, pair_forces)
 
-        pool.robot_halted[:n] = has_goal & (speed_scale == 0.0)
+        pool.robot_halted[:n] |= has_goal & (speed_scale == 0.0)  # this planner's rows only: has_goal is theirs alone
         f_att = ((desired_v * speed_scale)[:, None] * e_goal - vel) / relax[:, None]
         at_goal = (dist_goal[:, 0] < _EPS) | ~has_goal
         f_att[at_goal] = 0.0

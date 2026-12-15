@@ -1888,6 +1888,9 @@ class AgentManager(TimeNode):
         pool.store_prev_vel()
         self._carrier.hold_still(pool)
         n = pool.n
+        # set by each local planner for its own rows (`AgentPool.robot_halted`): cleared once, before them all, as with
+        # more than one planner each sees the others' rows without a goal
+        pool.robot_halted[:n] = False
         active_mask = pool.policy_idx[:n] != -1
         if not np.any(active_mask):
             pool.vel[:n] = 0.0
