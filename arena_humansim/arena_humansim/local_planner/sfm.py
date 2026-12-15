@@ -77,6 +77,31 @@ def _aware_in_touch(pool: AgentPool, n: int, pair_obs: np.ndarray, pair_nbr: np.
     return np.concatenate([pair_obs, pair_nbr[touch][new].astype(pair_obs.dtype)]), np.concatenate([pair_nbr, pair_obs[touch][new].astype(pair_nbr.dtype)])
 
 
+def _stand_rather_than_back_off(pool: AgentPool, n: int, vel: np.ndarray, at_goal: np.ndarray) -> None:
+    """A long-cane user (no sight: it knows of others only once its cane or body touches them) stops on contact and does
+    not back off from its way: of the velocity the forces give it (`vel`, its rows of the pool, changed in place) the
+    part back against the way to its goal is dropped, so it stands, and keeps any part to the side
+    (plans/CANE_ENCOUNTERS.md R2: on contact stop within one step, then stand). Without this the push of someone it
+    touches, at that short range stronger than its pull to the goal, walks it backwards, and as a walker turns no faster
+    than its turn rate, it turns round on a small loop to do so, walks with the stream, and loops back: it circles in
+    place in a stream coming the other way. This is its own response to the push: the crowd may still shove its body
+    back, and a hold the route sets (`Locomotion.constrain`) still rolls it back from a narrow passage's mouth when it
+    is told to make way there. The velocity it walks with after the turn rate limit (`AgentManager.tick`) is left as it
+    is: dropping its backward part there as well keeps a cane user from giving way at all to a wheelchair that presses
+    it, which cannot step aside either, and the two lock a junction."""
+    touch_only = (pool.vision_range[:n] <= 0.0) & (pool.cane_reach[:n] > 0.0) & (pool.kind[:n] != KIND_ROBOT) & pool.has_goal[:n] & ~at_goal
+    if not np.any(touch_only):
+        return
+    rows = np.flatnonzero(touch_only)
+    way = pool.goal_pos[rows] - pool.pos[rows]
+    length = np.hypot(way[:, 0], way[:, 1])
+    way = way / np.maximum(length, _EPS)[:, None]
+    along = np.sum(vel[rows] * way, axis=1)
+    back = along < 0.0
+    if np.any(back):
+        vel[rows[back]] -= along[back, None] * way[back]
+
+
 def _resize_1d(arr: np.ndarray, new_capacity: int, old_capacity: int) -> np.ndarray:
     out = np.zeros(new_capacity, dtype=arr.dtype)
     out[:old_capacity] = arr[:old_capacity]
@@ -625,6 +650,7 @@ class SFMPlanner(LocalPlanner):
             new_vel[too_fast] *= (max_v[too_fast] / speed[too_fast])[:, None]
 
         new_vel[at_goal] = 0.0
+        _stand_rather_than_back_off(pool, n, new_vel, at_goal)
         pool.vel[:n] = new_vel
 
         if store_forces:
