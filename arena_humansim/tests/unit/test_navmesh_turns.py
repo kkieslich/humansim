@@ -525,3 +525,64 @@ def test_two_pinches_with_no_room_between_them_are_one_stretch_wherever_the_rout
     narrow, width = way.narrows[0]
     assert width == pytest.approx(1.0, abs=0.01)
     assert x - 1.0 - TURN_STEP <= narrow.start <= x - 1.0 + TURN_STEP and x + 1.0 - TURN_STEP <= narrow.end <= x + 1.0 + TURN_STEP
+
+
+def _desk_aisle_planner() -> NavMeshPlanner:
+    """Two halls of 10 x 10 m joined by an aisle 1.07 m wide and 10 m long between rows of desks (office_1's cross
+    aisle), with a desk bay 1.0 m wide opening off its north side over x -0.5..0.5, 0.77 m deep: too narrow for an adult
+    and a wheelchair to pass each other in the aisle, wide enough for one to stand in the bay while the other passes."""
+    h = 0.535
+    outline = [(-15.0, -5.0), (-5.0, -5.0), (-5.0, -h), (5.0, -h), (5.0, -5.0), (15.0, -5.0), (15.0, 5.0), (5.0, 5.0), (5.0, h), (0.5, h), (0.5, 1.3), (-0.5, 1.3), (-0.5, h), (-5.0, h), (-5.0, 5.0), (-15.0, 5.0)]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls(list(zip(outline, outline[1:] + outline[:1], strict=True)))
+    planner.set_timing(0.05, 8.0)
+    return planner
+
+
+def test_one_getting_up_beside_an_aisle_waits_for_a_wheelchair_already_in_it(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A wheelchair came in at the east end of the aisle of `_desk_aisle_planner` and is 3 m in when an adult gets up in
+    the desk bay and sets off east, against it. The adult's route starts in the stretch with the bay's back wall behind
+    it: it cannot step back behind its hold line (`Narrow.retreat`), but it has not come in at either end and stands out
+    of the wheelchair's way. It waits in the bay where it stands, and the wheelchair goes on, rather than the
+    wheelchair rolling 3 m back out of the aisle for one that has not taken it."""
+    planner = _desk_aisle_planner()
+    chair = _walker(agent_factory, 1, 8.0, radius=0.325)
+    chair.params = attrs.evolve(chair.params, locomotion=SampledLocomotion(active=True, kinematics=1, footprint_length=1.1))
+    planner.compute([chair], _go({1: WEST}))
+    chair.state.pose.x = 2.0
+    planner.compute([chair], _go({1: WEST}))
+    adult = _walker(agent_factory, 2, 0.0, 0.95)
+    adult.state.pose.theta = -math.pi / 2.0
+    planner.compute([chair, adult], _go({1: WEST, 2: EAST}))
+    way = planner._turn_ways[2]
+    narrow = way.narrows[0][0]
+    assert narrow.start <= 0.0 and not narrow.retreat
+    command = planner.passage_commands().get(1)
+    assert command is None or (command.hold is None and not command.back), f"wheelchair held at {command.hold}, back {command.back}"
+    hold = _hold(planner, 2)
+    assert hold is not None and math.hypot(hold[0] - 0.0, hold[1] - 0.95) < 0.05, f"adult held at {hold}"
+
+
+def test_one_waiting_stands_clear_of_the_way_out_of_one_that_turns_as_it_comes_out(agent_factory: Callable[..., BaseAgent]) -> None:
+    """A stretch 0.93 m wide and 2 m long (x -2..0) opens into a hall. One comes through it east and turns north-east out
+    of the mouth for (4, 2); one coming down from the north to go west through it waits for it. The spot beside its own
+    line on its lane side lies on the way the first takes out of the stretch (office_1 seed 305: a wheelchair turning
+    south-east out of a 0.93 m stretch onto the adult waiting there, and both stood). It waits clear of that way by both
+    bodies and `PASS_GAP`."""
+    h = 0.465
+    outline = [(-15.0, -5.0), (-2.0, -5.0), (-2.0, -h), (0.0, -h), (0.0, -5.0), (10.0, -5.0), (10.0, 5.0), (0.0, 5.0), (0.0, h), (-2.0, h), (-2.0, 5.0), (-15.0, 5.0)]
+    planner = NavMeshPlanner(inflation_radius=0.38, comfort_radius=0.6, clearance_margin=0.25, lane_side="left", lane_weight=LANE_WEIGHT)
+    planner.set_walls(list(zip(outline, outline[1:] + outline[:1], strict=True)))
+    planner.set_timing(0.05, 8.0)
+    inside = _walker(agent_factory, 1, -8.0)
+    targets = _go({1: (4.0, 2.0), 2: WEST})
+    planner.compute([inside], _go({1: (4.0, 2.0)}))
+    inside.state.pose.x = -1.0
+    waiting = _walker(agent_factory, 2, 0.8, 4.0)
+    waiting.state.pose.theta = -math.pi / 2.0
+    planner.compute([inside, waiting], targets)
+    assert _hold(planner, 1) is None
+    hold = _hold(planner, 2)
+    assert hold is not None
+    gap = _off(hold, planner._path_cache[1][2])
+    assert gap >= 0.25 + 0.25 + PASS_GAP, f"waits at ({hold[0]:.2f}, {hold[1]:.2f}), {gap:.2f} m from the way out"
