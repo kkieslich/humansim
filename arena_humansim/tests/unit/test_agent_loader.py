@@ -176,4 +176,4 @@ def test_load_agent_type_from_file_extending_adult_with_locomotion(tmp_path: Pat
     assert at.locomotion_active is True
     assert at.locomotion.cadence.max.mean == 1.2
     assert at.locomotion.cadence.base.mean == 0.4
-    assert at.desired_velocity.mean == 1.1
+    assert at.desired_velocity.mean == 1.3

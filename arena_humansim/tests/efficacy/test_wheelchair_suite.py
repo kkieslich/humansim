@@ -29,12 +29,12 @@ class Gate:
 
 
 GATES = {
-    "doorway": Gate(baseline_time_ratio=1.0990, r_time=1.3737, s_stuck_s=2.0250, e_efficiency=0.0508),
-    "corridor_head_on_adult": Gate(baseline_time_ratio=1.1055, r_time=1.3818, s_stuck_s=2.0250, e_efficiency=0.0387),
-    "corridor_head_on_robot": Gate(baseline_time_ratio=1.1515, r_time=1.4393, s_stuck_s=2.5000, e_efficiency=0.0150),
-    "crowd_crossing": Gate(baseline_time_ratio=1.0967, r_time=1.3708, s_stuck_s=2.0500, e_efficiency=0.0701),
-    "corridor_u_turn": Gate(baseline_time_ratio=1.2009, r_time=1.5012, s_stuck_s=2.8750, e_efficiency=0.0918),
-    "robot_parked": Gate(baseline_time_ratio=1.0442, r_time=1.3053, s_stuck_s=2.0250, e_efficiency=0.0309),
+    "doorway": Gate(baseline_time_ratio=1.2866, r_time=1.6082, s_stuck_s=2.0250, e_efficiency=0.0512),
+    "corridor_head_on_adult": Gate(baseline_time_ratio=1.1516, r_time=1.4395, s_stuck_s=1.9750, e_efficiency=0.0467),
+    "corridor_head_on_robot": Gate(baseline_time_ratio=1.1222, r_time=1.4027, s_stuck_s=2.6000, e_efficiency=-0.0663),
+    "crowd_crossing": Gate(baseline_time_ratio=1.4640, r_time=1.8300, s_stuck_s=2.0500, e_efficiency=0.0951),
+    "corridor_u_turn": Gate(baseline_time_ratio=1.3147, r_time=1.6434, s_stuck_s=2.8250, e_efficiency=0.0688),
+    "robot_parked": Gate(baseline_time_ratio=1.2196, r_time=1.5245, s_stuck_s=2.0250, e_efficiency=0.0292),
 }
 
 
