@@ -10,7 +10,7 @@ from numba import njit, prange
 
 from arena_humansim.core import interaction_classes
 from arena_humansim.core.agents import BaseAgent
-from arena_humansim.core.agents.types import ParamDist
+from arena_humansim.core.agents.types import KINEMATICS, ParamDist
 from arena_humansim.core.pool import KIND_ROBOT
 from arena_humansim.utils.types import Pose2D, Segments
 from arena_humansim.utils.wall_grid import WallGrid, query_walls
@@ -311,6 +311,9 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range = np.zeros(0, dtype=np.float64)
         self._anisotropy = np.zeros(0, dtype=np.float64)
         self._side_bias = np.zeros(0, dtype=np.float64)
+        #: per row whether it can step sideways (holonomic): one that moves only along its heading (wheelchair, walking
+        #: frame, rollator) sidesteps by turning, so it keeps the share of a mutual sidestep
+        self._sidesteps = np.zeros(0, dtype=np.bool_)
         self._warmup()
 
     def _warmup(self) -> None:
@@ -371,6 +374,7 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range = np.zeros(cap, dtype=np.float64)
         self._anisotropy = np.zeros(cap, dtype=np.float64)
         self._side_bias = np.zeros(cap, dtype=np.float64)
+        self._sidesteps = np.zeros(cap, dtype=np.bool_)
 
     def on_pool_grow(self, new_capacity: int, old_capacity: int) -> None:
         self._relaxation_time = _resize_1d(self._relaxation_time, new_capacity, old_capacity)
@@ -378,6 +382,7 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range = _resize_1d(self._repulsion_range, new_capacity, old_capacity)
         self._anisotropy = _resize_1d(self._anisotropy, new_capacity, old_capacity)
         self._side_bias = _resize_1d(self._side_bias, new_capacity, old_capacity)
+        self._sidesteps = _resize_1d(self._sidesteps, new_capacity, old_capacity)
 
     def set_side(self, lane_side: str) -> None:
         """The side walkers sidestep to from an oncoming neighbour: right, left or none."""
@@ -396,6 +401,8 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range[idx] = self._param(lp, "repulsion_range")
         self._anisotropy[idx] = self._param(lp, "anisotropy")
         self._side_bias[idx] = self._param(lp, "side_bias")
+        loc = getattr(agent.params, "locomotion", None)
+        self._sidesteps[idx] = not (loc is not None and bool(loc.active) and int(loc.kinematics) == KINEMATICS.index("along_heading"))
 
     def on_pool_update(self, idx: int, agent: BaseAgent) -> None:
         self.on_pool_add(idx, agent)
@@ -406,6 +413,7 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range[idx] = self._repulsion_range[last]
         self._anisotropy[idx] = self._anisotropy[last]
         self._side_bias[idx] = self._side_bias[last]
+        self._sidesteps[idx] = self._sidesteps[last]
 
     def on_pool_reset(self) -> None:
         pass
@@ -542,8 +550,9 @@ class SFMPlanner(LocalPlanner):
                 # a neighbour ahead that walks towards one: a sideways push to one's preferred side. Each of two who see
                 # each other steps aside by its share; a long-cane user (no sight: it senses others by its cane alone)
                 # that does not sense this walker keeps its line and takes no share, so this walker, who sees it, steps
-                # aside for both. The push of the bodies stays as it is.
-                blind_nbr = (pool.vision_range[pair_nbr] <= 0.0) & (pool.vision_range[pair_obs] > 0.0) & ~nbr_is_robot
+                # aside for both. The push of the bodies stays as it is. One that moves only along its heading steps aside
+                # by turning: it keeps its share, as a turn across the stream is no step aside.
+                blind_nbr = (pool.vision_range[pair_nbr] <= 0.0) & (pool.vision_range[pair_obs] > 0.0) & ~nbr_is_robot & self._sidesteps[:n][pair_obs]
                 if np.any(blind_nbr):
                     seen = np.sort(pair_obs.astype(np.int64) * n + pair_nbr)
                     back = pair_nbr.astype(np.int64) * n + pair_obs
