@@ -318,6 +318,25 @@ def test_a_far_wall_that_is_no_guide_wall_is_no_lane_wall() -> None:
     assert _between(shaped.points, 30.0, 70.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
 
 
+def _ring(cx: float, cy: float, r: float, n: int = 16) -> list[Segment]:
+    pts = [(cx + r * np.cos(2.0 * np.pi * k / n), cy + r * np.sin(2.0 * np.pi * k / n)) for k in range(n)]
+    return list(zip(pts, pts[1:] + pts[:1], strict=True))
+
+
+def test_a_free_standing_pillar_in_front_of_the_trailed_wall_is_passed_not_trailed() -> None:
+    """A pillar between the route and the wall it trails (no guide wall: `guide_cast` leaves it out) hides the wall from
+    the rays across it for a metre; that gap is bridged along the wall's line, and the route passes the pillar on the
+    wall's side, where it fits, instead of dipping round the pillar as if it were the wall."""
+    wall: list[Segment] = [((0.0, 4.0), (30.0, 4.0))]
+    pillar = _ring(15.0, 2.9, 0.3)
+    cast, clearance = _world(wall + pillar)
+    guide, _ = _world(wall)
+    route = np.array([(1.0, 1.5), (29.0, 1.5)])
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, bridge=REACH, guide_cast=guide)
+    assert _between(shaped.points, 8.0, 22.0)[:, 1] == pytest.approx(4.0 - OFFSET, abs=1e-3)
+    assert clearance(sample(shaped.points, 0.05)[0]).min() >= BODY - 5e-3
+
+
 def test_a_tactile_strip_in_reach_stays_first_over_the_lane_side_wall() -> None:
     walls, route = _hug_south(8.0)
     cast, clearance = _world(walls)

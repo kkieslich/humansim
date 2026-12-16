@@ -104,8 +104,8 @@ def _runs(mask: np.ndarray, at: np.ndarray, min_run: float) -> np.ndarray:
 
 def _bridge(mask: np.ndarray, d: np.ndarray, known: np.ndarray, at: np.ndarray, gap: float) -> tuple[np.ndarray, np.ndarray]:
     """`mask` with its gaps of up to `gap` metres closed, and the wall distance `d` over each closed gap: the measured
-    one where `known`, else a straight line between the gap's two ends. So a wall is followed straight across a door or
-    a side passage."""
+    one where `known` (the wall itself, met further in or further out), else a straight line between the gap's two ends.
+    So a wall is followed straight across a door or a side passage, and past what stands free in front of it."""
     out, filled = mask.copy(), d.copy()
     held = np.flatnonzero(mask)
     for i, j in zip(held[:-1].tolist(), held[1:].tolist(), strict=True):
@@ -277,10 +277,10 @@ def follow_walls(
 
     A wall counts on a side where a ray across the route meets it within `reach`, its distance changing by less than
     `along` per metre over `MIN_RUN` or more, and, with `corridor` set, only between two such walls less than `corridor`
-    apart; a gap of up to `bridge` metres in it (a door, a side passage) is crossed straight. `prefer` is the side taken
-    where both have a wall (+1 left, -1 right, 0 the nearer); `either` False follows the preferred side only. With
-    `either`, a wall is followed where that is worth the way to it and back (`WORTH`), and the route crosses to the
-    other side only where that is the shorter way. The route nears and leaves a wall by `ramp` sideways per metre, with
+    apart; a gap of up to `bridge` metres in it (a door, a side passage, a pillar standing in front of it) is crossed
+    straight. `prefer` is the side taken where both have a wall (+1 left, -1 right, 0 the nearer); `either` False follows
+    the preferred side only. With `either`, a wall is followed where that is worth the way to it and back (`WORTH`), and
+    the route crosses to the other side only where that is the shorter way. The route nears and leaves a wall by `ramp` sideways per metre, with
     `early` starting before the wall's stretch where the floor allows, goes round outer corners along the wall, keeps
     its ends, and never comes closer to a wall than `body`; where it would, it moves less. A long body (`axial`: from
     its middle to the middle of each end disc) also keeps `ends` at both end discs, along the route's direction.
@@ -319,7 +319,7 @@ def follow_walls(
         if not either and sides[k] != prefer:
             allowed[:, k] = False
         if bridge > 0.0:
-            allowed[:, k], d[:, k] = _bridge(allowed[:, k], d[:, k], hit[:, k] & (d[:, k] <= reach), at, bridge)
+            allowed[:, k], d[:, k] = _bridge(allowed[:, k], d[:, k], is_guide[:, k] & (d[:, k] <= reach), at, bridge)
         allowed[:, k] = _runs(allowed[:, k], at, MIN_RUN)
     tac_allowed: np.ndarray | None = None
     tac_near: np.ndarray | None = None
