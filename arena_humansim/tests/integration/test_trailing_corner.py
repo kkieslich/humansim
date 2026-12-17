@@ -4,8 +4,9 @@ walkers at a hall corner) without stopping short of its route's corner point (na
 Before the corner points kept only the body clearance and the waypoint advanced only once passed, the walker spent
 10-14 s within 1.5 m of the box corner, hovering short of a point the wall push kept it from reaching.
 
-Heading south with the corridor on the west side, it trails the west wall to the corridor: a route that kept the lane
-side by trailing the east wall crossed about 7 m of open floor to the corridor's mouth, up to 3.4 m from any wall."""
+Keeping left, heading south with the corridor on the west side, it trails the east wall, its own side's (the west one
+is the other direction's: plans/CANE_ENCOUNTERS.md R8), and where its turn leaves that wall it crosses the open floor
+straight to the corridor's mouth, never further from a wall than its type's trailing reach."""
 
 from __future__ import annotations
 
@@ -36,9 +37,9 @@ WALLS = [
 BOX_CORNER = (1.2, 0.0)
 GOAL = Pose2D(x=-11.0, y=-1.0)
 SPAWN = (3.0, 18.0)
-#: once this far from its spawn (on open floor, 2-3 m from the walls), the walker stays within `NEAR_WALL` of a wall:
-#: trailing the west wall it keeps within 1.06 m, the lane-side east wall route went up to 3.42 m out [m]
-LEFT_SPAWN, NEAR_WALL = 3.0, 1.5
+#: once this far from its spawn (on open floor, 2-3 m from the walls), the walker stays within `NEAR_WALL` of a wall,
+#: the blind_white_cane type's `wall_trailing.reach` [m]
+LEFT_SPAWN, NEAR_WALL = 3.0, 4.5
 
 
 def _wall_distance(x: float, y: float) -> float:
@@ -55,6 +56,7 @@ def test_a_long_cane_user_turns_a_boxed_corner_without_hovering_at_it(manager_fa
     mgr = manager_factory(scenario, node_name="test_trailing_corner", extra_params=[Parameter("global_planner.lane_side", Parameter.Type.STRING, "left")])
     near = 0.0
     out = 0.0
+    east = []
     arrived = False
     for _ in range(int(120.0 / DT)):
         mgr.tick()
@@ -67,9 +69,12 @@ def test_a_long_cane_user_turns_a_boxed_corner_without_hovering_at_it(manager_fa
             near += DT
         if np.hypot(x - SPAWN[0], y - SPAWN[1]) > LEFT_SPAWN:
             out = max(out, _wall_distance(x, y))
+        if 6.0 < y < 14.0:
+            east.append(x)
         if np.hypot(x - GOAL.x, y - GOAL.y) < 0.5:
             arrived = True
             break
     assert arrived
     assert 0.0 < near <= 8.0, f"{near:.1f} s within 1.5 m of the box corner"
     assert out <= NEAR_WALL, f"{out:.2f} m from the nearest wall on open floor"
+    assert east and min(east) > 8.0 - 1.0, f"trails the west wall (x down to {min(east):.2f}), not its own, the east one"

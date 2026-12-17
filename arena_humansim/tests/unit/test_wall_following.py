@@ -127,11 +127,18 @@ def test_an_outer_corner_is_walked_along_the_wall() -> None:
 
 
 def test_a_door_in_the_wall_is_crossed_straight() -> None:
+    """Within `bridge` the wall counts as followed across the door; a wider gap is followed by none, and the route
+    crosses its open floor straight to where the wall goes on (`_cross`), not back towards its own line and out again."""
     wall: list[Segment] = [((0.0, 4.0), (13.0, 4.0)), ((15.0, 4.0), (30.0, 4.0))]
-    kept = _trail(wall, MIDDLE, bridge=REACH)
-    assert _between(kept, 5.0, 25.0)[:, 1] == pytest.approx(4.0 - OFFSET)
-    left = _trail(wall, MIDDLE)
-    assert _between(left, 13.5, 14.5)[:, 1].min() < 4.0 - OFFSET - 0.2
+    cast, clearance = _world(wall)
+    kept = follow_walls(MIDDLE, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, bridge=REACH)
+    assert _between(kept.points, 5.0, 25.0)[:, 1] == pytest.approx(4.0 - OFFSET)
+    door = (kept.points[:, 0] >= 13.5) & (kept.points[:, 0] <= 14.5)
+    assert kept.follows[door].all()
+    left = follow_walls(MIDDLE, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0)
+    door = (left.points[:, 0] >= 13.5) & (left.points[:, 0] <= 14.5)
+    assert door.any() and not left.follows[door].any()
+    assert _between(left.points, 5.0, 25.0)[:, 1] == pytest.approx(4.0 - OFFSET)
 
 
 def test_offset_zero_only_measures_the_route() -> None:
@@ -278,25 +285,66 @@ def _hug_south(width: float, length: float = 100.0) -> tuple[list[Segment], np.n
     return [((0.0, 0.0), (length, 0.0)), ((0.0, width), (length, width))], np.array([(1.0, 0.6), (length - 1.0, 0.6)])
 
 
-def test_the_lane_side_wall_of_a_two_way_corridor_is_trailed_though_beyond_reach() -> None:
-    """8 m corridor (no wider than twice the reach): the far, lane-side wall is trailed, and the way across it never
-    leaves the reach of both walls."""
-    walls, route = _hug_south(8.0)
-    points = _trail(walls, route, prefer=1.0)
-    assert _between(points, 30.0, 70.0)[:, 1] == pytest.approx(8.0 - OFFSET, abs=1e-3)
-    _, clearance = _world(walls)
-    assert clearance(sample(points, 0.1)[0]).max() <= REACH
+def _lane_everywhere(points: np.ndarray) -> np.ndarray:
+    """Everywhere a corridor the crowd keeps lanes in (the navmesh asks its `LaneField`)."""
+    return np.ones(len(points), dtype=bool)
 
 
-def test_the_lane_side_wall_is_taken_only_where_the_run_along_it_is_worth_the_way_across() -> None:
-    """The other side costs `OTHER_SIDE` per metre, the way across and back a metre per metre: along 40 m of corridor
-    (2 x 7 m across against 0.25 x 38 m) the near wall stays."""
+@pytest.mark.parametrize("width", [8.0, 10.0, 12.0])
+def test_in_a_lane_corridor_only_the_traffic_side_wall_is_trailed_however_far_across(width: float) -> None:
+    """Keep left in a corridor with lanes: the far, left wall is trailed and the near one, the other direction's, never
+    (plans/CANE_ENCOUNTERS.md R8), however far across the corridor the own wall lies."""
+    walls, route = _hug_south(width)
+    cast, clearance = _world(walls)
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, lanes=_lane_everywhere)
+    assert _between(shaped.points, 30.0, 70.0)[:, 1] == pytest.approx(width - OFFSET, abs=1e-3)
+    assert (shaped.points[:, 1] > OFFSET + 0.1).sum() >= len(shaped.points) - 2
+    assert (shaped.side[shaped.follows] == 1.0).all()
+
+
+def test_in_a_lane_corridor_the_other_side_s_wall_is_not_trailed_even_where_the_own_is_not_worth_the_way() -> None:
+    """Along 40 m the way across to the own wall and back (2 x 7 m) is worth it, and the other side is out of the
+    question; along 10 m it is not, and the route stays as it is rather than take the other direction's wall."""
+    cast, clearance = _world(_hug_south(8.0, 40.0)[0])
+    long = follow_walls(_hug_south(8.0, 40.0)[1], cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, lanes=_lane_everywhere)
+    assert _between(long.points, 12.0, 28.0)[:, 1] == pytest.approx(8.0 - OFFSET, abs=1e-3)
+    short = follow_walls(np.array([(1.0, 0.6), (11.0, 0.6)]), cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, lanes=_lane_everywhere)
+    assert short.points[:, 1] == pytest.approx(0.6)
+
+
+def test_where_its_turn_leaves_its_wall_a_cane_crosses_the_open_floor_straight_to_the_next() -> None:
+    """Keep right at a tee (an 8 m corridor along x, a 6 m branch north from x in [20, 26]): turning left into the
+    branch, the route trails the south wall, its own, past the branch's mouth and crosses the junction straight to the
+    branch's east wall, its own there. It never comes near the inner corner (20, 8), where those leaving the branch
+    turn right."""
+    walls: list[Segment] = [((0.0, 0.0), (40.0, 0.0)), ((0.0, 8.0), (20.0, 8.0)), ((20.0, 8.0), (20.0, 30.0)), ((26.0, 30.0), (26.0, 8.0)), ((26.0, 8.0), (40.0, 8.0))]
+    cast, clearance = _world(walls)
+    route = np.array([(2.0, 3.0), (21.0, 3.0), (24.0, 9.0), (24.0, 28.0)])
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=-1.0, either=True, ramp=1.0, bridge=REACH, lanes=_lane_everywhere)
+    points = sample(shaped.points, 0.1)[0]
+    assert _between(points, 8.0, 18.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
+    branch = points[(points[:, 1] >= 14.0) & (points[:, 1] <= 24.0)]
+    assert branch[:, 0] == pytest.approx(26.0 - OFFSET, abs=1e-3)
+    assert np.hypot(points[:, 0] - 20.0, points[:, 1] - 8.0).min() > 3.0
+    # between the two walls it crosses straight: every point lies on the line from the one wall to the other
+    held = np.flatnonzero(shaped.follows)
+    gap = held[np.diff(held, append=held[-1]) > 1][0]
+    a, b = shaped.points[gap], shaped.points[held[held > gap][0]]
+    crossing = shaped.points[gap : held[held > gap][0] + 1]
+    assert len(crossing) > 4
+    u = (b - a) / np.hypot(*(b - a))
+    assert np.abs((crossing - a) @ np.array([-u[1], u[0]])).max() < 1e-6
+
+
+def test_without_lanes_the_preferred_side_is_only_preferred() -> None:
+    """Where the route has no traffic side (no lanes: the routers give it none), a wall within reach on the other side
+    is trailed at `OTHER_SIDE` per metre, and the far one beyond reach is not: along 40 m the near wall stays."""
     walls, route = _hug_south(8.0, 40.0)
     points = _trail(walls, route, prefer=1.0)
     assert _between(points, 12.0, 28.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
 
 
-def test_a_corridor_wider_than_twice_the_reach_keeps_the_nearer_wall() -> None:
+def test_without_lanes_a_wall_beyond_reach_is_not_trailed_and_the_nearer_is() -> None:
     walls, route = _hug_south(10.0)
     points = _trail(walls, route, prefer=1.0)
     assert _between(points, 30.0, 70.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
@@ -309,18 +357,37 @@ def test_with_one_wall_only_the_nearer_wall_is_trailed_whatever_the_lane_side() 
 
 
 def test_a_far_wall_that_is_no_guide_wall_is_no_lane_wall() -> None:
-    """Only guide walls count (`guide_cast`): where the far wall is none (a closed pillar ring, an island), the near
-    wall is trailed."""
+    """Only guide walls count (`guide_cast`): where the far wall is none (a closed pillar ring, an island), it is not
+    trailed, also in a lane corridor."""
     walls, route = _hug_south(8.0)
     cast, clearance = _world(walls)
     guide, _ = _world(walls[:1])
-    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, guide_cast=guide)
-    assert _between(shaped.points, 30.0, 70.0)[:, 1] == pytest.approx(OFFSET, abs=1e-3)
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, guide_cast=guide, lanes=_lane_everywhere)
+    assert _between(shaped.points, 30.0, 70.0)[:, 1].max() < 8.0 - OFFSET - 1.0
+
+
+def _ring(cx: float, cy: float, r: float, n: int = 16) -> list[Segment]:
+    pts = [(cx + r * np.cos(2.0 * np.pi * k / n), cy + r * np.sin(2.0 * np.pi * k / n)) for k in range(n)]
+    return list(zip(pts, pts[1:] + pts[:1], strict=True))
+
+
+def test_a_free_standing_pillar_in_front_of_the_trailed_wall_is_passed_not_trailed() -> None:
+    """A pillar between the route and the wall it trails (no guide wall: `guide_cast` leaves it out) hides the wall from
+    the rays across it for a metre; that gap is bridged along the wall's line, and the route passes the pillar on the
+    wall's side, where it fits, instead of dipping round the pillar as if it were the wall."""
+    wall: list[Segment] = [((0.0, 4.0), (30.0, 4.0))]
+    pillar = _ring(15.0, 2.9, 0.3)
+    cast, clearance = _world(wall + pillar)
+    guide, _ = _world(wall)
+    route = np.array([(1.0, 1.5), (29.0, 1.5)])
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, bridge=REACH, guide_cast=guide)
+    assert _between(shaped.points, 8.0, 22.0)[:, 1] == pytest.approx(4.0 - OFFSET, abs=1e-3)
+    assert clearance(sample(shaped.points, 0.05)[0]).min() >= BODY - 5e-3
 
 
 def test_a_tactile_strip_in_reach_stays_first_over_the_lane_side_wall() -> None:
     walls, route = _hug_south(8.0)
     cast, clearance = _world(walls)
     strip = WallGrid([((0.0, 2.0), (100.0, 2.0))])
-    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, tactile_cast=lambda o, d, f: cast_rays(strip, o, d, f))
+    shaped = follow_walls(route, cast, clearance, body=BODY, offset=OFFSET, reach=REACH, prefer=1.0, either=True, ramp=1.0, tactile_cast=lambda o, d, f: cast_rays(strip, o, d, f), lanes=_lane_everywhere)
     assert _between(shaped.points, 30.0, 70.0)[:, 1] == pytest.approx(2.0, abs=1e-3)
