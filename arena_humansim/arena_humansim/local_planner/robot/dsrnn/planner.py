@@ -11,7 +11,7 @@ import numpy as np
 from arena_humansim.core.agents import BaseAgent
 from arena_humansim.utils.types import Pose2D
 
-from ..base import RobotPolicy, fetch_to_disk, policy_cache_dir
+from ..base import RobotPolicy, fetch_to_disk, load_checkpoint, policy_cache_dir
 from .obs import build_robot_node, build_spatial_edges, build_temporal_edge
 
 if TYPE_CHECKING:
@@ -109,10 +109,7 @@ class DSRNNPlanner(RobotPolicy):
         # The checkpoint is saved as a Policy state_dict with a `base.` prefix
         # for SRNN params and a `dist.` prefix for the action head; we load both
         # with stripped prefixes to populate our submodule.
-        try:
-            ckpt = torch.load(self._checkpoint_path, map_location=self._device, weights_only=True)
-        except (TypeError, RuntimeError):
-            ckpt = torch.load(self._checkpoint_path, map_location=self._device)
+        ckpt = load_checkpoint(self._checkpoint_path, self._device)
 
         state = ckpt
         if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
