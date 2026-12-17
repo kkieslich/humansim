@@ -6,7 +6,7 @@ from collections.abc import Callable
 import attrs
 import numpy as np
 
-from arena_humansim.utils.directional_lanes import LANE_CORRIDOR_MIN
+from arena_humansim.utils.directional_lanes import LANE_CAST_FAR
 
 #: Spacing of the samples a route is measured and moved at [m]
 STEP = 0.5
@@ -16,7 +16,9 @@ RAMP = 0.5
 ALONG = 1.0
 #: A wall is followed where it runs along the route for longer than the way to it and back times this
 WORTH = 1.0
-#: The other side than the preferred one costs this much per metre followed
+#: The other side than the preferred one costs this much per metre followed, where the route has no traffic side (no
+#: lanes there: a room, a junction's interior, a corridor too narrow to pass in). Where it has one, the other side's wall
+#: is the other direction's and is never followed (`follow_walls`, `lanes`)
 OTHER_SIDE = 0.25
 #: A stretch of wall shorter than this is no wall to follow [m]
 MIN_RUN = 1.5
@@ -230,26 +232,23 @@ def _square(points: np.ndarray, left: np.ndarray, d: np.ndarray, held: np.ndarra
     return np.clip(out, 1.0 / math.hypot(1.0, along), 1.0)
 
 
-def _lane_wall(points: np.ndarray, toward: np.ndarray, d_other: np.ndarray, other: np.ndarray, gap: np.ndarray, cast: Cast, guide_cast: Cast | None, reach: float, along: float, offset: float) -> tuple[np.ndarray, np.ndarray]:
-    """Per sample whether the guide wall on the lane side (unit directions `toward`) can be trailed although it lies
-    beyond `reach`, and its distance: the other side has a steady guide wall (`other`, at `d_other`), the lane side one
-    within twice `reach` that is steady too, and the corridor between them is one the crowd keeps lanes in
-    (`LANE_CORRIDOR_MIN`, the routers' own bound) and no wider than twice `reach`, so that the way across to the
-    lane-side wall never leaves the reach of both walls. A long-cane user keeps to the crowd's side by the wall it
-    trails, not by a line across open floor: where only one wall is in reach (a one-walled hall, a wider corridor), or
-    a free-standing pillar or no guide wall stands across, there is no lane wall and the nearer wall is trailed."""
-    far = 2.0 * reach + offset
-    d = cast(points, toward, far)
-    hit = d < far - 1e-9
+def _lane_wall(points: np.ndarray, toward: np.ndarray, lane: np.ndarray, gap: np.ndarray, cast: Cast, guide_cast: Cast | None, along: float) -> tuple[np.ndarray, np.ndarray]:
+    """Per sample whether the guide wall on the traffic side (unit directions `toward`) can be trailed although it lies
+    beyond the reach, and its distance: the sample lies in a corridor where the crowd keeps lanes (`lane`), and the ray
+    to that side meets a steady guide wall within the lane field's own range (`LANE_CAST_FAR`): the wall that bounds the
+    walker's own lane. A long-cane user keeps right (or left) as the crowd does, by the wall on its own side, and
+    crosses open floor to it (plans/CANE_ENCOUNTERS.md R8: the Osaka City tactile block guideline teaches keeping to one
+    side, NFB writes that traffic puts cane users on the right of a path). A free-standing pillar is no guide wall."""
+    d = cast(points, toward, LANE_CAST_FAR)
+    hit = d < LANE_CAST_FAR - 1e-9
     if guide_cast is not None:
-        hit &= np.abs(d - guide_cast(points, toward, far)) <= 1e-6
+        hit &= np.abs(d - guide_cast(points, toward, LANE_CAST_FAR)) <= 1e-6
     change = np.abs(np.diff(d)) / gap
     steady = np.ones(len(d), dtype=bool)
     steady[1:] &= change <= along
     steady[:-1] |= change <= along
     steady[0] = change[0] <= along
-    width = d + d_other
-    return hit & steady & other & (d > reach) & (width >= LANE_CORRIDOR_MIN) & (width <= 2.0 * reach), d
+    return hit & steady & lane, d
 
 
 def follow_walls(
@@ -272,6 +271,7 @@ def follow_walls(
     ends: float = 0.0,
     guide_cast: Cast | None = None,
     tactile_cast: Cast | None = None,
+    lanes: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> Shaped:
     """`polyline` moved sideways so that it keeps `offset` from a wall wherever one runs along it.
 
@@ -280,7 +280,11 @@ def follow_walls(
     apart; a gap of up to `bridge` metres in it (a door, a side passage, a pillar standing in front of it) is crossed
     straight. `prefer` is the side taken where both have a wall (+1 left, -1 right, 0 the nearer); `either` False follows
     the preferred side only. With `either`, a wall is followed where that is worth the way to it and back (`WORTH`), and
-    the route crosses to the other side only where that is the shorter way. The route nears and leaves a wall by `ramp` sideways per metre, with
+    the route crosses to the other side only where that is the shorter way (`OTHER_SIDE`); between two walls it follows,
+    it crosses the open floor straight (`_cross`). `lanes(points)`, per point whether it lies where the crowd keeps
+    lanes, gives the route a traffic side there: with `either` and a `prefer` side, the other side's wall there is the
+    other direction's and is never followed, and the wall on the own side is followed however far across the corridor
+    it lies (`_lane_wall`). The route nears and leaves a wall by `ramp` sideways per metre, with
     `early` starting before the wall's stretch where the floor allows, goes round outer corners along the wall, keeps
     its ends, and never comes closer to a wall than `body`; where it would, it moves less. A long body (`axial`: from
     its middle to the middle of each end disc) also keeps `ends` at both end discs, along the route's direction.
@@ -315,11 +319,15 @@ def follow_walls(
     if corridor > 0.0:
         allowed &= (steady.all(axis=1) & (width < corridor))[:, None]
     sides = (1.0, -1.0)
+    # the traffic side: where the crowd keeps lanes, the other side's wall is the other direction's
+    lane = np.asarray(lanes(points), dtype=bool) if lanes is not None and either and prefer != 0.0 else np.zeros(n, dtype=bool)
     for k in range(2):
         if not either and sides[k] != prefer:
             allowed[:, k] = False
         if bridge > 0.0:
             allowed[:, k], d[:, k] = _bridge(allowed[:, k], d[:, k], is_guide[:, k] & (d[:, k] <= reach), at, bridge)
+        if sides[k] != prefer:
+            allowed[:, k] &= ~lane
         allowed[:, k] = _runs(allowed[:, k], at, MIN_RUN)
     tac_allowed: np.ndarray | None = None
     tac_near: np.ndarray | None = None
@@ -353,10 +361,10 @@ def follow_walls(
                 tac_allowed[:, k], s_tac[:, k] = _bridge(tac_allowed[:, k], s_tac[:, k], no_known, at, bridge)
             tac_allowed[:, k] = _runs(tac_allowed[:, k], at, MIN_RUN)
 
-    if either and prefer != 0.0 and reach > 0.0:
-        # the lane-side wall of a two-way corridor, where no floor tactile guide is in reach (those stay first)
+    if lane.any() and reach > 0.0:
+        # the wall on the traffic side, where no floor tactile guide is in reach (those stay first)
         k = sides.index(prefer)
-        lane_wall, d_lane = _lane_wall(points, left * prefer, d[:, 1 - k], hit[:, 1 - k] & steady[:, 1 - k] & is_guide[:, 1 - k], gap, cast, guide_cast, reach, along, offset)
+        lane_wall, d_lane = _lane_wall(points, left * prefer, lane, gap, cast, guide_cast, along)
         if tac_near is not None:
             lane_wall &= ~tac_near
         if lane_wall.any():
@@ -417,6 +425,9 @@ def follow_walls(
     else:
         return none
     moved = points + shift[:, None] * left
+    if either:
+        moved, crossed = _cross(moved, states, clearance, body, axial, ends)
+        shift = np.where(crossed, np.hypot(*(moved - points).T), shift)
     lined = points + full[:, None] * left
     line = np.where((_fits(lined, clearance, body, axial, ends, tangents) & (states != 0))[:, None], lined, moved)
     for corners in (True, False):
@@ -424,6 +435,26 @@ def follow_walls(
         if _clear(out, clearance, body, axial, ends, changed):
             return Shaped(out, follows, side, wide, np.zeros(len(out), dtype=bool), on)
     return none
+
+
+def _cross(moved: np.ndarray, states: np.ndarray, clearance: Clearance, body: float, axial: float, ends: float) -> tuple[np.ndarray, np.ndarray]:
+    """`moved` with each stretch that follows no wall between two that do laid straight from the last point on the one
+    wall to the first on the next, where that leg keeps the body clear: a cane user whose turn leaves the wall it
+    trails, or whose wall breaks off, crosses the open floor straight to the next wall, not back to the way it would
+    walk without one and out again. Also which points moved."""
+    out = moved.copy()
+    crossed = np.zeros(len(moved), dtype=bool)
+    walls = (states == 1) | (states == 2)
+    for a, b in _edges(states == 0):
+        if a == 0 or b == len(moved) or not (walls[a - 1] and walls[b]):
+            continue
+        p, q = moved[a - 1], moved[b]
+        if not _legs(np.vstack([p, q]), clearance, body, axial, ends).all():
+            continue
+        share = np.arange(1, b - a + 1) / (b - a + 1)
+        out[a:b] = p + share[:, None] * (q - p)
+        crossed[a:b] = True
+    return out, crossed
 
 
 def _corners(moved: np.ndarray, line: np.ndarray, tangents: np.ndarray, states: np.ndarray, shift: np.ndarray, width: np.ndarray, clearance: Clearance, body: float, far: float, add: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:

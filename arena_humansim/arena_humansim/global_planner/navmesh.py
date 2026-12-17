@@ -212,7 +212,7 @@ class NoGo:
     router: Router
     meshed: set[tuple[float, ...]] = attrs.field(factory=set)
     blocked: np.ndarray = attrs.field(factory=lambda: np.zeros(0, np.int64))
-    routers: dict[tuple[float, bool], Router] = attrs.field(factory=dict)
+    routers: dict[float, Router] = attrs.field(factory=dict)
     body: dict[float, Router] = attrs.field(factory=dict)
     #: the slowdown per mesh edge of the crowd at the last congestion update (`_nogo_congestion`), and the paces walkers
     #: kept on its edges (`Paces`)
@@ -454,7 +454,7 @@ class NavMeshPlanner(GlobalPlanner):
 
         self._mesh: Mesh | None = None
         self._router: Router | None = None
-        self._routers: dict[tuple[float, bool], Router] = {}
+        self._routers: dict[float, Router] = {}
         self._body_routers: dict[float, Router] = {}
         #: per agent the last target it had a route to (`_escape`)
         self._routed: dict[int, tuple[float, float]] = {}
@@ -775,41 +775,37 @@ class NavMeshPlanner(GlobalPlanner):
         for router in (nogo.router, *nogo.routers.values()):
             router.set_congestion(slowdown)
 
-    def _base(self, closed: frozenset[str], lanes: bool = True) -> Router:
-        """The inflation router of agents that do not climb the halves `closed` (`lanes`: as `_router_for`)."""
+    def _base(self, closed: frozenset[str]) -> Router:
+        """The inflation router of agents that do not climb the halves `closed`."""
         assert self._router is not None
-        if not lanes:
-            return self._router_for(self._inflation_radius, closed, lanes)
         return self._router if not closed else self._nogo_for(closed).router
 
-    def _keeps_lanes(self, agent_id: int) -> bool:
-        """Whether an agent's routes keep the lanes: not one that trails walls (`wall_trailing`), which keeps to the
-        crowd's side by the wall it trails (`follow_walls`), not by a lane line across open floor."""
+    def _trails(self, agent_id: int) -> bool:
+        """Whether an agent trails walls (`wall_trailing`): its route keeps the lanes as every route does, and its cane
+        keeps to its side of them by the wall on that side (`follow_walls`, `lanes`)."""
         manner = self._manners.get(agent_id)
-        return manner is None or not manner[0].active
+        return manner is not None and manner[0].active
 
-    def _router_for(self, clearance: float, closed: frozenset[str] = frozenset(), lanes: bool = True) -> Router:
-        """The router that keeps `clearance` from the walls, built on first use; with `lanes` False one without lane
-        costs (`_keeps_lanes`), the same where the lanes have no weight."""
+    def _router_for(self, clearance: float, closed: frozenset[str] = frozenset()) -> Router:
+        """The router that keeps `clearance` from the walls, built on first use."""
         assert self._router is not None and self._mesh is not None
         field, weight = self._lanes()
-        lanes = lanes or weight == 0.0
-        key = (max(clearance, self._inflation_radius), lanes)
+        key = max(clearance, self._inflation_radius)
         if closed:
             nogo = self._nogo_for(closed)
-            if clearance <= self._inflation_radius + 1e-9 and lanes:
+            if clearance <= self._inflation_radius + 1e-9:
                 return nogo.router
             if key not in nogo.routers:
-                nogo.routers[key] = Router(nogo.mesh, key[0], self._comfort_radius, field, weight if lanes else 0.0)
+                nogo.routers[key] = Router(nogo.mesh, key, self._comfort_radius, field, weight)
                 if len(nogo.blocked):
                     nogo.routers[key].set_blocked(nogo.blocked)
                 if self._crowd is not None:
                     self._nogo_congestion(nogo)
             return nogo.routers[key]
-        if clearance <= self._inflation_radius + 1e-9 and lanes:
+        if clearance <= self._inflation_radius + 1e-9:
             return self._router
         if key not in self._routers:
-            router = Router(self._mesh, key[0], self._comfort_radius, field, weight if lanes else 0.0)
+            router = Router(self._mesh, key, self._comfort_radius, field, weight)
             if len(self._blocked_edges):
                 router.set_blocked(self._blocked_edges)
             if self._slowdown is not None:
@@ -946,7 +942,7 @@ class NavMeshPlanner(GlobalPlanner):
         gates: list[Gate] = []
         for aid in goals:
             entry = self._path_cache.get(aid)
-            if entry is None or entry[3] + 2 >= len(entry[1]) or aid not in positions or not self._takes_straight_legs(aid) or not self._keeps_lanes(aid):
+            if entry is None or entry[3] + 2 >= len(entry[1]) or aid not in positions or not self._takes_straight_legs(aid) or self._trails(aid):
                 continue
             gate = self._gate_of(aid)
             if gate is not None:
@@ -1230,9 +1226,10 @@ class NavMeshPlanner(GlobalPlanner):
 
     def _shape(self, agent_id: int, router: Router, polyline: np.ndarray) -> np.ndarray:
         """The route of an agent that trails walls (`wall_trailing`) or keeps a lane in corridors (`passage`): laid
-        `offset` from the wall it follows, on the lane side where it has the choice. A lane is entered and left in line
-        with it (`approach`, `leave`), and a stretch narrower than the agent's `two_way_width` gets an approach beside
-        its mouth where the agent waits. Any other agent's route as it is."""
+        `offset` from the wall it follows, on the lane side where it has the choice; where the crowd keeps lanes, a cane
+        user trails only the wall on its own side. A lane is entered and left in line with it (`approach`, `leave`), and
+        a stretch narrower than the agent's `two_way_width` gets an approach beside its mouth where the agent waits. Any
+        other agent's route as it is."""
         self._shapes.pop(agent_id, None)
         manner = self._manners.get(agent_id)
         if manner is None or len(polyline) < 2 or router.r < self._inflation_radius - 1e-9:
@@ -1243,7 +1240,10 @@ class NavMeshPlanner(GlobalPlanner):
         prefer = {"right": -1.0, "left": 1.0}.get(self._lane_side, 0.0)
         if trailing.active:
             tactile_cast = self._tactile_cast if len(self._tactile_segments) else None
-            shaped = follow_walls(polyline, self._cast, router.clearance, body=body, offset=trailing.offset, reach=trailing.reach, prefer=prefer, either=True, ramp=TRAIL_RAMP, bridge=trailing.reach, guide_cast=self._guide_cast, tactile_cast=tactile_cast)
+            field, weight = self._lanes()
+            # where the crowd keeps lanes, the cane keeps to its traffic side by the wall on that side
+            lanes = (lambda points: field.offsets(points)[2] > 0.0) if weight > 0.0 else None
+            shaped = follow_walls(polyline, self._cast, router.clearance, body=body, offset=trailing.offset, reach=trailing.reach, prefer=prefer, either=True, ramp=TRAIL_RAMP, bridge=trailing.reach, guide_cast=self._guide_cast, tactile_cast=tactile_cast, lanes=lanes)
             narrow = 0.0
         else:
             lanes = passage.lanes and prefer != 0.0
@@ -2703,10 +2703,10 @@ class NavMeshPlanner(GlobalPlanner):
             for group in by_target.values():
                 plans.update(self._plan_group(self._router, group))
             return plans
-        by_goal: dict[tuple[float, float, float, frozenset[str], bool, bool], list[tuple[int, Pose2D, Pose2D]]] = {}
+        by_goal: dict[tuple[float, float, float, frozenset[str], bool], list[tuple[int, Pose2D, Pose2D]]] = {}
         for agent_id, agent_pos, target in requests:
             clearance = self.clearance_for(self._radius_of(agent_id))
-            by_goal.setdefault((target.x, target.y, clearance, self._class_of.get(agent_id, frozenset()), self._keeps_lanes(agent_id), agent_id in self._sides), []).append((agent_id, agent_pos, target))
+            by_goal.setdefault((target.x, target.y, clearance, self._class_of.get(agent_id, frozenset()), agent_id in self._sides), []).append((agent_id, agent_pos, target))
         # the groups plan side by side (`together`): the searches their routers hand out run at once
         for found in run_steps(together(*(self._plan_goal_steps(key, group) for key, group in by_goal.items()))):
             plans.update(found)
@@ -2717,14 +2717,14 @@ class NavMeshPlanner(GlobalPlanner):
                 self._route_slow.pop(aid, None)
         return plans
 
-    def _plan_goal_steps(self, key: tuple[float, float, float, frozenset[str], bool, bool], group: list[tuple[int, Pose2D, Pose2D]]) -> Steps[dict[int, list[Pose2D] | None]]:
-        """The routes of one group of `_plan` (one target, clearance, closed halves, lane keeping and whether its
+    def _plan_goal_steps(self, key: tuple[float, float, float, frozenset[str], bool], group: list[tuple[int, Pose2D, Pose2D]]) -> Steps[dict[int, list[Pose2D] | None]]:
+        """The routes of one group of `_plan` (one target, clearance, closed halves and whether its
         walkers cannot step aside): a planning step. Both its routers weigh the steps by the paces of the group's body
         class where walkers of that class walked (`_paced_router`)."""
-        _, _, clearance, closed, lanes, side = key
+        _, _, clearance, closed, side = key
         klass = (clearance, side)
-        base = self._paced_router(self._base(closed, lanes), klass, closed)
-        router = self._paced_router(self._router_for(clearance, closed, lanes), klass, closed)
+        base = self._paced_router(self._base(closed), klass, closed)
+        router = self._paced_router(self._router_for(clearance, closed), klass, closed)
         found = yield from self._plan_group_steps(router, group, base)
         if router is not base:
             # no route keeps the margin (a door narrower than the agent's comfort): the bare inflation radius
@@ -2810,8 +2810,7 @@ class NavMeshPlanner(GlobalPlanner):
         if body is None or last is None:
             return None
         closed = self._class_of.get(agent_id, frozenset())
-        lanes = self._keeps_lanes(agent_id)
-        base = self._base(closed, lanes)
+        base = self._base(closed)
         snapped = self.snap_terminal(target)
         goal = np.array([snapped.x, snapped.y], dtype=np.float64)
         reach, walked = base.components(np.array([goal, last]))
@@ -2834,7 +2833,7 @@ class NavMeshPlanner(GlobalPlanner):
             return None
         out = Pose2D(x=float(pts[back, 0]), y=float(pts[back, 1]))
         entry = [(agent_id, out, target)]
-        rest = (yield from self._plan_group_steps(self._router_for(clearance, closed, lanes), entry, base)).get(agent_id) or (yield from self._plan_group_steps(base, entry, base)).get(agent_id)
+        rest = (yield from self._plan_group_steps(self._router_for(clearance, closed), entry, base)).get(agent_id) or (yield from self._plan_group_steps(base, entry, base)).get(agent_id)
         if rest is None:
             return None
         head = [Pose2D(x=float(x), y=float(y)) for x, y in line[1 : int(np.searchsorted(along, at[back]))]]
