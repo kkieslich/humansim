@@ -20,7 +20,7 @@ from arena_humansim.core.agents import BaseAgent
 from arena_humansim.utils.types import Pose2D
 
 from .. import LocalPlanner
-from ..robot.base import fetch_to_disk
+from ..robot.base import fetch_to_disk, load_checkpoint
 from ..socialgail.history import HistoryBuffer
 from .scaling import assemble_supplement, meters_to_pixels, pixels_to_meters, velocity_from_history
 
@@ -130,10 +130,7 @@ class NSPPlanner(LocalPlanner):
 
         self._torch = torch
         self._device = torch.device(self._device_str)
-        try:
-            ckpt = torch.load(self._checkpoint_path, map_location=self._device, weights_only=True)
-        except (TypeError, RuntimeError):
-            ckpt = torch.load(self._checkpoint_path, map_location=self._device)
+        ckpt = load_checkpoint(self._checkpoint_path, self._device)
         params = ckpt["hyper_params"]
         enc = tuple(params["enc_size"]) if isinstance(params["enc_size"], (list, tuple)) else (params["enc_size"],)
         dec = tuple(params["dec_size"]) if isinstance(params["dec_size"], (list, tuple)) else (params["dec_size"],)

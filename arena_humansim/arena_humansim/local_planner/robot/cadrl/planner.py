@@ -11,7 +11,7 @@ import numpy as np
 from arena_humansim.core.agents import BaseAgent
 from arena_humansim.utils.types import Pose2D
 
-from ..base import RobotPolicy, fetch_to_disk, policy_cache_dir
+from ..base import RobotPolicy, fetch_to_disk, load_checkpoint, policy_cache_dir
 from .obs import build_observation
 
 if TYPE_CHECKING:
@@ -101,10 +101,7 @@ class CADRLPlanner(RobotPolicy):
         self._torch = torch
         self._device = torch.device(self._device_str)
 
-        try:
-            ckpt = torch.load(self._checkpoint_path, map_location=self._device, weights_only=True)
-        except (TypeError, RuntimeError):
-            ckpt = torch.load(self._checkpoint_path, map_location=self._device)
+        ckpt = load_checkpoint(self._checkpoint_path, self._device)
 
         if isinstance(ckpt, dict) and "state_dict" in ckpt:
             state = ckpt["state_dict"]
