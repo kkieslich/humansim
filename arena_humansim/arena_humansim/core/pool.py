@@ -79,6 +79,11 @@ class AgentPool:
         self.robot_repulsion_gain = np.ones(capacity, dtype=np.float64)
         self.robot_reaction_gain = np.ones(capacity, dtype=np.float64)
         self.robot_blind = np.zeros(capacity, dtype=np.bool_)
+        self.robot_halt = np.zeros(capacity, dtype=np.bool_)
+        self.robot_halted = np.zeros(capacity, dtype=np.bool_)  # set each tick by the local planner: held still for a robot ahead
+        self.robot_yields = np.ones(capacity, dtype=np.bool_)
+        self.cane_reach = np.zeros(capacity, dtype=np.float64)
+        self.cane_width = np.zeros(capacity, dtype=np.float64)
 
         self.goal_pos = np.zeros((capacity, 2), dtype=np.float64)
         self.has_goal = np.zeros(capacity, dtype=np.bool_)
@@ -149,6 +154,7 @@ class AgentPool:
         self.has_goal_theta[i] = False
         self.latched[i] = False
         self.prev_vel[i] = self.vel[i]
+        self.robot_halted[i] = False
         self.kind[i] = 0
         self.interaction_class[i] = 0
         self.axial_offset[i] = 0.0
@@ -186,6 +192,10 @@ class AgentPool:
         self.robot_repulsion_gain[i] = perc.robot_repulsion_gain
         self.robot_reaction_gain[i] = perc.robot_reaction_gain
         self.robot_blind[i] = perc.robot_blind
+        self.robot_halt[i] = perc.robot_halt
+        self.robot_yields[i] = perc.robot_yields
+        self.cane_reach[i] = perc.cane_reach
+        self.cane_width[i] = perc.cane_width
 
     def swap_remove(self, agent_id: int) -> int | None:
         idx = self._id_to_idx.pop(agent_id)
@@ -213,6 +223,11 @@ class AgentPool:
                 self.robot_repulsion_gain,
                 self.robot_reaction_gain,
                 self.robot_blind,
+                self.robot_halt,
+                self.robot_halted,
+                self.robot_yields,
+                self.cane_reach,
+                self.cane_width,
                 self.has_goal,
                 self.has_terminal,
                 self.goal_theta,
@@ -343,6 +358,13 @@ class AgentPool:
         self.robot_repulsion_gain = _resize_1d(self.robot_repulsion_gain)
         self.robot_reaction_gain = _resize_1d(self.robot_reaction_gain)
         self.robot_blind = _resize_1d(self.robot_blind)
+        self.robot_halt = _resize_1d(self.robot_halt)
+        self.robot_halted = _resize_1d(self.robot_halted)
+        yields_new = np.ones(new_cap, dtype=self.robot_yields.dtype)
+        yields_new[:old] = self.robot_yields[:old]
+        self.robot_yields = yields_new
+        self.cane_reach = _resize_1d(self.cane_reach)
+        self.cane_width = _resize_1d(self.cane_width)
         self.goal_pos = _resize_2d(self.goal_pos)
         self.has_goal = _resize_1d(self.has_goal)
         self.terminal_pos = _resize_2d(self.terminal_pos)

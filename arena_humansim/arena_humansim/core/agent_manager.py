@@ -1563,6 +1563,7 @@ class AgentManager(TimeNode):
         self._pool.robot_repulsion_gain[idx] = perception.robot_repulsion_gain
         self._pool.robot_reaction_gain[idx] = perception.robot_reaction_gain
         self._pool.robot_blind[idx] = perception.robot_blind
+        self._pool.robot_yields[idx] = perception.robot_yields
 
     def _lookup_agent_name(self, name: str, kind: int | None = None) -> int | None:
         """Exact name, else the unique agent whose name ends in ``/name``, optionally restricted to one AgentState kind."""
@@ -1887,6 +1888,9 @@ class AgentManager(TimeNode):
         pool.store_prev_vel()
         self._carrier.hold_still(pool)
         n = pool.n
+        # set by each local planner for its own rows (`AgentPool.robot_halted`): cleared once, before them all, as with
+        # more than one planner each sees the others' rows without a goal
+        pool.robot_halted[:n] = False
         active_mask = pool.policy_idx[:n] != -1
         if not np.any(active_mask):
             pool.vel[:n] = 0.0
@@ -3012,7 +3016,7 @@ class AgentManager(TimeNode):
     def _update_animation_states(self) -> None:
         pool = self._pool
         n = pool.n
-        pool.animation_state[:n] = locomotion_states(pool.vel[:n], pool.has_goal[:n], pool.desired_vel[:n])
+        pool.animation_state[:n] = locomotion_states(pool.vel[:n], pool.has_goal[:n], pool.desired_vel[:n], pool.robot_halted[:n])
         pool.animation_state[:n][self._zones.standing(pool)] = AnimationType.IDLE
 
     def _mark_roster_dirty(self) -> None:

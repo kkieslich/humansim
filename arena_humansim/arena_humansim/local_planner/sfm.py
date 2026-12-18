@@ -10,7 +10,7 @@ from numba import njit, prange
 
 from arena_humansim.core import interaction_classes
 from arena_humansim.core.agents import BaseAgent
-from arena_humansim.core.agents.types import ParamDist
+from arena_humansim.core.agents.types import KINEMATICS, ParamDist
 from arena_humansim.core.pool import KIND_ROBOT
 from arena_humansim.utils.types import Pose2D, Segments
 from arena_humansim.utils.wall_grid import WallGrid, query_walls
@@ -34,11 +34,72 @@ _DEFAULT_CLASS_GAINS: dict[tuple[str, str], tuple[float, float]] = {
     ("wheelchair", "robot"): (1.5, 1.3),
 }
 
+# robot_response "halt" (assumed, not measured): a walker waits for a moving robot in its path, walks at HALT_SLOW_FACTOR
+# of its speed while a moving robot is near but out of its path, and steers around a robot that stands still like any obstacle.
+HALT_SLOW_FACTOR = 0.5
+HALT_PATH_MARGIN = 0.3  # m beyond the two radii: a robot ahead closer than this to the walker's line is in its path
+HALT_MOVING_SPEED = 0.05  # m/s: a slower robot is not waited for, it may never move off
+
+
+def _halt_response(diff: np.ndarray, heading: np.ndarray, clearance: np.ndarray, robot_speed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For a halting walker and each robot it perceives (diff = walker - robot): whether the robot is waited for (it moves),
+    and the share of the desired speed kept for it: 0 while it is in the walker's path ahead, HALT_SLOW_FACTOR otherwise."""
+    cos_h, sin_h = np.cos(heading), np.sin(heading)
+    along = -(diff[:, 0] * cos_h + diff[:, 1] * sin_h)
+    lateral = np.abs(diff[:, 1] * cos_h - diff[:, 0] * sin_h)
+    in_path = (along > 0.0) & (lateral < clearance + HALT_PATH_MARGIN)
+    return robot_speed > HALT_MOVING_SPEED, np.where(in_path, 0.0, HALT_SLOW_FACTOR)
+
+
 _WALL_CUTOFF_RANGES = 28.0
 #: neighbours whose body surface is farther than this from one's own get no occlusion test (their push is below
 #: 2.1 * exp(-2 / 0.3) ~ 0.003 m/s^2 at the default range)
 _OCCLUSION_MAX_GAP = 2.0
 _WALL_QUERY_CAPACITY = 64
+
+
+def _aware_in_touch(pool: AgentPool, n: int, pair_obs: np.ndarray, pair_nbr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The perceived pairs, made mutual where a long-cane user is in touch with someone: whom its cane or body touches
+    (it perceives them, `perception.default._cane_pairs`) perceives it in turn, where and how fast it walks, as a seen
+    neighbour. Inferred from R10 (plans/CANE_ENCOUNTERS.md): people in touch speak, and a voice at that range is well
+    localised (Lessard et al. 1998). It lasts while they are in touch (the cane's reach and the bodies): from there on
+    the two avoid each other as any two walkers who see each other, each by its share."""
+    cane = (pool.vision_range[:n] <= 0.0) & (pool.cane_reach[:n] > 0.0) & (pool.kind[:n] != KIND_ROBOT)
+    touch = cane[pair_obs] & (pool.kind[pair_nbr] != KIND_ROBOT)
+    if not np.any(touch):
+        return pair_obs, pair_nbr
+    seen = np.sort(pair_obs.astype(np.int64) * n + pair_nbr)
+    back = pair_nbr[touch].astype(np.int64) * n + pair_obs[touch]
+    at = np.minimum(np.searchsorted(seen, back), len(seen) - 1)
+    new = seen[at] != back
+    if not np.any(new):
+        return pair_obs, pair_nbr
+    return np.concatenate([pair_obs, pair_nbr[touch][new].astype(pair_obs.dtype)]), np.concatenate([pair_nbr, pair_obs[touch][new].astype(pair_nbr.dtype)])
+
+
+def _stand_rather_than_back_off(pool: AgentPool, n: int, vel: np.ndarray, at_goal: np.ndarray) -> None:
+    """A long-cane user (no sight: it knows of others only once its cane or body touches them) stops on contact and does
+    not back off from its way: of the velocity the forces give it (`vel`, its rows of the pool, changed in place) the
+    part back against the way to its goal is dropped, so it stands, and keeps any part to the side
+    (plans/CANE_ENCOUNTERS.md R2: on contact stop within one step, then stand). Without this the push of someone it
+    touches, at that short range stronger than its pull to the goal, walks it backwards, and as a walker turns no faster
+    than its turn rate, it turns round on a small loop to do so, walks with the stream, and loops back: it circles in
+    place in a stream coming the other way. This is its own response to the push: the crowd may still shove its body
+    back, and a hold the route sets (`Locomotion.constrain`) still rolls it back from a narrow passage's mouth when it
+    is told to make way there. The velocity it walks with after the turn rate limit (`AgentManager.tick`) is left as it
+    is: dropping its backward part there as well keeps a cane user from giving way at all to a wheelchair that presses
+    it, which cannot step aside either, and the two lock a junction."""
+    touch_only = (pool.vision_range[:n] <= 0.0) & (pool.cane_reach[:n] > 0.0) & (pool.kind[:n] != KIND_ROBOT) & pool.has_goal[:n] & ~at_goal
+    if not np.any(touch_only):
+        return
+    rows = np.flatnonzero(touch_only)
+    way = pool.goal_pos[rows] - pool.pos[rows]
+    length = np.hypot(way[:, 0], way[:, 1])
+    way = way / np.maximum(length, _EPS)[:, None]
+    along = np.sum(vel[rows] * way, axis=1)
+    back = along < 0.0
+    if np.any(back):
+        vel[rows[back]] -= along[back, None] * way[back]
 
 
 def _resize_1d(arr: np.ndarray, new_capacity: int, old_capacity: int) -> np.ndarray:
@@ -294,6 +355,9 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range = np.zeros(0, dtype=np.float64)
         self._anisotropy = np.zeros(0, dtype=np.float64)
         self._side_bias = np.zeros(0, dtype=np.float64)
+        #: per row whether it can step sideways (holonomic): one that moves only along its heading (wheelchair, walking
+        #: frame, rollator) sidesteps by turning, so it keeps the share of a mutual sidestep
+        self._sidesteps = np.zeros(0, dtype=np.bool_)
         self._warmup()
 
     def _warmup(self) -> None:
@@ -354,6 +418,7 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range = np.zeros(cap, dtype=np.float64)
         self._anisotropy = np.zeros(cap, dtype=np.float64)
         self._side_bias = np.zeros(cap, dtype=np.float64)
+        self._sidesteps = np.zeros(cap, dtype=np.bool_)
 
     def on_pool_grow(self, new_capacity: int, old_capacity: int) -> None:
         self._relaxation_time = _resize_1d(self._relaxation_time, new_capacity, old_capacity)
@@ -361,6 +426,7 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range = _resize_1d(self._repulsion_range, new_capacity, old_capacity)
         self._anisotropy = _resize_1d(self._anisotropy, new_capacity, old_capacity)
         self._side_bias = _resize_1d(self._side_bias, new_capacity, old_capacity)
+        self._sidesteps = _resize_1d(self._sidesteps, new_capacity, old_capacity)
 
     def set_side(self, lane_side: str) -> None:
         """The side walkers sidestep to from an oncoming neighbour: right, left or none."""
@@ -379,6 +445,8 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range[idx] = self._param(lp, "repulsion_range")
         self._anisotropy[idx] = self._param(lp, "anisotropy")
         self._side_bias[idx] = self._param(lp, "side_bias")
+        loc = getattr(agent.params, "locomotion", None)
+        self._sidesteps[idx] = not (loc is not None and bool(loc.active) and int(loc.kinematics) == KINEMATICS.index("along_heading"))
 
     def on_pool_update(self, idx: int, agent: BaseAgent) -> None:
         self.on_pool_add(idx, agent)
@@ -389,6 +457,7 @@ class SFMPlanner(LocalPlanner):
         self._repulsion_range[idx] = self._repulsion_range[last]
         self._anisotropy[idx] = self._anisotropy[last]
         self._side_bias[idx] = self._side_bias[last]
+        self._sidesteps[idx] = self._sidesteps[last]
 
     def on_pool_reset(self) -> None:
         pass
@@ -454,10 +523,7 @@ class SFMPlanner(LocalPlanner):
         dist_goal_safe = np.maximum(dist_goal, _EPS)
         e_goal = d_goal / dist_goal_safe
 
-        f_att = (desired_v[:, None] * e_goal - vel) / relax[:, None]
-        at_goal = (dist_goal[:, 0] < _EPS) | ~has_goal
-        f_att[at_goal] = 0.0
-
+        speed_scale = np.ones(n, dtype=np.float64)
         f_rep = np.zeros((n, 2), dtype=np.float64)
         indptr = pool.neighbor_indptr
         indices = pool.neighbor_indices
@@ -467,6 +533,7 @@ class SFMPlanner(LocalPlanner):
         if len(indices) > 0:
             pair_obs = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr))
             pair_nbr = indices
+            pair_obs, pair_nbr = _aware_in_touch(pool, n, pair_obs, pair_nbr)
 
             offsets = pool.axial_offset[:n]
             if np.any(offsets > 0.0):
@@ -495,6 +562,13 @@ class SFMPlanner(LocalPlanner):
                 robot_pairs = pair_obs[nbr_is_robot]
                 eff_strength[nbr_is_robot] *= pool.robot_repulsion_gain[robot_pairs]
                 eff_range[nbr_is_robot] *= pool.robot_reaction_gain[robot_pairs]
+                halting = np.flatnonzero(nbr_is_robot & pool.robot_halt[pair_obs])
+                if halting.size > 0:
+                    obs = pair_obs[halting]
+                    robot_speed = np.hypot(pool.vel[pair_nbr[halting], 0], pool.vel[pair_nbr[halting], 1])
+                    waits, scale = _halt_response(diff[halting], pool.theta[obs], r_ij[halting], robot_speed)
+                    eff_strength[halting[waits]] = 0.0  # no steering around a robot it waits for
+                    np.minimum.at(speed_scale, obs[waits], scale[waits])
             eff_range = np.maximum(eff_range, 1e-4)
             magnitudes = eff_strength * np.exp((r_ij - dists) / eff_range)
             if self.occlusion:
@@ -518,7 +592,18 @@ class SFMPlanner(LocalPlanner):
             pair_forces = magnitudes[:, None] * normals
             bias = self._side_bias[:n][pair_obs] * self.side
             if self.side != 0.0 and np.any(bias != 0.0):
-                # a neighbour ahead that walks towards one: a sideways push to one's preferred side
+                # a neighbour ahead that walks towards one: a sideways push to one's preferred side. Each of two who see
+                # each other steps aside by its share; a long-cane user (no sight: it senses others by its cane alone)
+                # that does not sense this walker keeps its line and takes no share, so this walker, who sees it, steps
+                # aside for both. Once they touch, they are aware of each other (`_aware_in_touch`) and each takes its
+                # share. The push of the bodies stays as it is. One that moves only along its heading steps aside
+                # by turning: it keeps its share, as a turn across the stream is no step aside.
+                blind_nbr = (pool.vision_range[pair_nbr] <= 0.0) & (pool.vision_range[pair_obs] > 0.0) & ~nbr_is_robot & self._sidesteps[:n][pair_obs]
+                if np.any(blind_nbr):
+                    seen = np.sort(pair_obs.astype(np.int64) * n + pair_nbr)
+                    back = pair_nbr.astype(np.int64) * n + pair_obs
+                    at = np.minimum(np.searchsorted(seen, back), len(seen) - 1)
+                    bias = np.where(blind_nbr & (seen[at] != back), 2.0 * bias, bias)
                 e_i = e_goal[pair_obs]
                 nbr_speed_sq = np.sum(vel[pair_nbr] * vel[pair_nbr], axis=1)
                 intent_oncoming = (nbr_speed_sq < 0.0625) & has_goal[pair_nbr] & (np.sum(e_goal[pair_nbr] * e_i, axis=1) < -0.3)
@@ -526,6 +611,11 @@ class SFMPlanner(LocalPlanner):
                 side = np.column_stack([e_i[:, 1], -e_i[:, 0]])
                 pair_forces = pair_forces + (magnitudes * bias * oncoming)[:, None] * side
             np.add.at(f_rep, pair_obs, pair_forces)
+
+        pool.robot_halted[:n] |= has_goal & (speed_scale == 0.0)  # this planner's rows only: has_goal is theirs alone
+        f_att = ((desired_v * speed_scale)[:, None] * e_goal - vel) / relax[:, None]
+        at_goal = (dist_goal[:, 0] < _EPS) | ~has_goal
+        f_att[at_goal] = 0.0
 
         f_wall = self._compute_wall_forces_vectorized(pos, radii, pool.theta[:n], pool.axial_offset[:n])
 
@@ -560,6 +650,7 @@ class SFMPlanner(LocalPlanner):
             new_vel[too_fast] *= (max_v[too_fast] / speed[too_fast])[:, None]
 
         new_vel[at_goal] = 0.0
+        _stand_rather_than_back_off(pool, n, new_vel, at_goal)
         pool.vel[:n] = new_vel
 
         if store_forces:
@@ -607,9 +698,7 @@ class SFMPlanner(LocalPlanner):
         e_goal_x = dx_goal / dist_goal
         e_goal_y = dy_goal / dist_goal
 
-        f_att_x = (params.desired_velocity * e_goal_x - cur_vx) / lp["relaxation_time"]
-        f_att_y = (params.desired_velocity * e_goal_y - cur_vy) / lp["relaxation_time"]
-
+        speed_scale = 1.0
         f_rep_x = 0.0
         f_rep_y = 0.0
         if belief is not None:
@@ -645,6 +734,13 @@ class SFMPlanner(LocalPlanner):
                     eff_r = eff_r.copy()
                     eff_s[is_robot_nbr] *= rep_gain
                     eff_r[is_robot_nbr] *= react_gain
+                    if agent.params.perception.robot_halt:
+                        robots = np.flatnonzero(is_robot_nbr)
+                        robot_speed = np.array([math.hypot(*neighbors[k].velocity) for k in robots])
+                        heading = np.full(robots.size, agent.state.pose.theta)
+                        waits, scale = _halt_response(diff[robots], heading, np.full(robots.size, r_ij), robot_speed)
+                        eff_s[robots[waits]] = 0.0  # no steering around a robot it waits for
+                        speed_scale = float(scale[waits].min(initial=1.0))
                 eff_r = np.maximum(eff_r, 1e-4)
                 magnitudes = eff_s * np.exp((r_ij - dists) / eff_r)
 
@@ -655,6 +751,9 @@ class SFMPlanner(LocalPlanner):
                 forces = magnitudes[:, np.newaxis] * normals
                 f_rep_x = float(forces[:, 0].sum())
                 f_rep_y = float(forces[:, 1].sum())
+
+        f_att_x = (params.desired_velocity * speed_scale * e_goal_x - cur_vx) / lp["relaxation_time"]
+        f_att_y = (params.desired_velocity * speed_scale * e_goal_y - cur_vy) / lp["relaxation_time"]
 
         f_wall_x = 0.0
         f_wall_y = 0.0

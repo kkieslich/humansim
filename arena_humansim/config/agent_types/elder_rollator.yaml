@@ -3,26 +3,29 @@
 # Gait: profile walk_rollator (arena_runtime human profiles), fitted from the retargeted Kimodo clip
 # rollator (stride 1.10 s at 0.6 m/s); speed/lateral harmonics measured on the clip's root track.
 # Footprint: a 1.0 m capsule along the heading covers the body and the rollator ahead of it (0.57 m wide, 0.69 m deep).
-# Turning: a rollator is steered, not pivoted on the spot: wider turns and slower pivots than a free walker.
+# Turning: a rollator is steered, not pivoted on the spot: wider turns and slower pivots than a free walker, and no
+# sidesteps (along_heading); a sharp turn is made by pivoting while nearly stopped.
 name: elder_rollator
 extends: elder
 
-desired_velocity: {mean: 0.6, std: 0.05, clip_low: 0.45, clip_high: 0.75}
-max_velocity: {mean: 0.75, std: 0.05, clip_low: 0.6, clip_high: 0.9}
-agent_radius: {mean: 0.32, std: 0.01, clip_low: 0.3, clip_high: 0.35}
-max_acceleration: {mean: 0.5, std: 0.1, clip_low: 0.3, clip_high: 0.8}
-max_deceleration: {mean: 0.8, std: 0.1, clip_low: 0.5, clip_high: 1.2}
-min_turning_radius: {mean: 0.6, std: 0.05, clip_low: 0.4, clip_high: 1.0}
-pivot_angular_velocity: {mean: 0.6, std: 0.1, clip_low: 0.4, clip_high: 0.9}
+desired_velocity: {mean: 0.56, std: 0.18, clip_low: 0.2, clip_high: 1.0}  # acute geriatric inpatients walk 0.56 ± 0.18 m/s with a rollator, Werner et al. 2020 Sensors Table 2
+max_velocity: {mean: 0.76, std: 0.1, clip_low: 0.4, clip_high: 1.3}  # estimate, no study: the adult's max/comfortable ratio 1.5/1.1 on that mean
+idle_gaze_rate: 0.0  # no turning the body to look around when standing, the rollator would swing round with it
+agent_radius: {mean: 0.32, std: 0.01, clip_low: 0.3, clip_high: 0.35}  # RollatorFitted 0.571 x 0.689 m, see SOURCES.md
+max_acceleration: {mean: 0.5, std: 0.1, clip_low: 0.3, clip_high: 0.8}  # estimate, see SOURCES.md
+max_deceleration: {mean: 0.8, std: 0.1, clip_low: 0.5, clip_high: 1.2}  # estimate, see SOURCES.md
+min_turning_radius: {mean: 0.6, std: 0.05, clip_low: 0.4, clip_high: 1.0}  # estimate, see SOURCES.md
+pivot_angular_velocity: {mean: 0.6, std: 0.1, clip_low: 0.4, clip_high: 0.9}  # estimate, see SOURCES.md
 
 locomotion:
+  kinematics: along_heading
   cadence: {base: 0.4, per_speed: 0.8485, min: 0.4, max: 2.2}
   phase_warp: {split: 0.5772}
   speed_profile:
     harmonics: [[0.087, -3.09], [0.098, -1.84]]
   lateral_profile:
     harmonics: [[0.22, 0.15], [0.015, -2.91]]
-  footprint_length: 1.0
+  footprint_length: 1.0  # RollatorFitted 0.571 x 0.689 m, see SOURCES.md
 
 pose:
   hold: {l: {radius: 0.018, angle: -35}, r: {radius: 0.018, angle: -35}}  # RollatorFitted foam grips, diagonal across the palm (index base to heel of the hand)

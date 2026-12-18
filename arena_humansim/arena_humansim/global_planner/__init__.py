@@ -10,7 +10,7 @@ import attrs
 import numpy as np
 
 from arena_humansim.core.agents import BaseAgent
-from arena_humansim.core.pool import KIND_ROBOT, PoolAware
+from arena_humansim.core.pool import KIND_ROBOT, AgentPool, PoolAware
 from arena_humansim.params import LANE_SIDES, LANE_WEIGHT  # noqa: F401 - the node parameters' defaults, re-exported
 from arena_humansim.utils import ModuleRegistry
 from arena_humansim.utils.loggable import Loggable
@@ -47,8 +47,8 @@ ARRIVE_M = 0.3
 #: A robot that moves less than `ROBOT_STILL_M` [m] in `ROBOT_STILL_S` [s] stands still (parked, docked, waiting, jammed):
 #: a walker it blocks may plan round it. A moving robot is never on a walker's map; local forces handle it.
 ROBOT_STILL_S, ROBOT_STILL_M = 3.0, 0.15
-#: A walker blocked by a robot that stands still: its body within `BLOCK_NEAR` [m] of the robot's body, and it moved less
-#: than `STALL_M` in the last `BLOCK_WAIT_S` [s] (it waited that long before it goes round)
+#: A walker blocked by a robot that stands still: its body within `BLOCK_NEAR` [m] of the robot's body, and it advanced
+#: less than `STALL_M` along its route in the last `BLOCK_WAIT_S` [s] (it waited that long before it goes round)
 BLOCK_NEAR, BLOCK_WAIT_S = 0.6, 2.0
 
 Robots = dict[int, tuple[float, float, float]]
@@ -182,6 +182,8 @@ UNROUTABLE_STAND, UNROUTABLE_STAND_S = 0.5, 2.0
 class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
     def __init__(self, replan_distance: float = 1.0) -> None:
         self._replan_distance = replan_distance
+        #: the pool the agent manager attached: whom the local planner held still for a robot (`_halted_for_robot`)
+        self._agent_pool: AgentPool | None = None
         self._path_cache: dict[int, tuple[tuple[float, float], list[Pose2D], np.ndarray, int]] = {}
         self._cached_results: dict[int, Pose2D] = {}
         self._wall_segments: list[Segment] = []
@@ -205,7 +207,8 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         self._robots: Robots = {}
         self._robot_since: dict[int, tuple[float, float, int]] = {}
         self._blockers: dict[int, Robots] = {}
-        self._waited: dict[int, tuple[float, float, int]] = {}
+        #: per walker where it was, its route odometer then (`_progress`, nan without one) and the tick, since it last moved on
+        self._waited: dict[int, tuple[float, float, float, int]] = {}
         #: the legs with no route of the last `compute` (walker, its target rounded to mm, where it stood), and per walker
         #: the target it was last warned about (one warning per walker and target)
         self._unroutable: list[tuple[int, tuple[float, float], tuple[float, float]]] = []
@@ -370,8 +373,9 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
         against a wall. Each plans anew with the passage it is stuck in priced up for it alone (`_stuck`): the stretch of
         its route `STUCK_AHEAD` ahead, at the slowdown it met there. The passages a walker stalled in add up, and all of
         them stay priced in its plans until it advances `STALL_M` along its route again: a replan cannot send it back
-        into the passage it just left. A walker held for its turn at a narrow passage (`_waiting`) and one at its target
-        start counting afresh (one at its target forgets its passages; one held keeps them); one with no route counts
+        into the passage it just left. A walker held for its turn at a narrow passage (`_waiting`), one the local planner
+        holds still for a robot in its path (`_halted_for_robot`) and one at its target start counting afresh (one at its
+        target forgets its passages; one held keeps them); one with no route counts
         its progress towards its target. Passing a waypoint, a new route and a new target are no reset: the progress is
         measured on the route the walker followed, so a walker following a moving target stalls as any other. Counts
         this `compute` as one tick."""
@@ -398,7 +402,7 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             pos, target = positions[aid], navigate[aid]
             entry = self._progress.get(aid)
             left = math.hypot(target.x - pos.x, target.y - pos.y)
-            if entry is None or left <= STALL_M or self._waiting(aid):
+            if entry is None or left <= STALL_M or self._waiting(aid) or self._halted_for_robot(aid):
                 self._progress[aid] = (pos.x, pos.y, 0.0, 0.0, self._tick)
                 if entry is None or left <= STALL_M:
                     self._stuck.pop(aid, None)
@@ -432,6 +436,20 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
     def _waiting(self, agent_id: int) -> bool:
         """Whether the agent waits on purpose (held for its turn at a narrow passage): no stall. None does here."""
         return False
+
+    def attach(self, pool: AgentPool) -> None:
+        self._agent_pool = pool
+
+    def _halted_for_robot(self, agent_id: int) -> bool:
+        """Whether the local planner holds the agent still for a robot in its path (`AgentPool.robot_halted`, set on the
+        last tick, e.g. a long-cane user with `robot_response: halt`): it waits for the robot to pass, it has not stalled."""
+        pool = self._agent_pool
+        if pool is None:
+            return False
+        try:
+            return bool(pool.robot_halted[pool.idx(agent_id)])
+        except KeyError:
+            return False
 
     def paths(self, legs: Sequence[tuple[Pose2D, Pose2D]]) -> list[list[Pose2D] | None]:
         """The planned path of each (start, goal) leg between snapped terminals, None where none reaches the goal."""
@@ -471,9 +489,12 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
 
     def _note_blockers(self, agents: list[BaseAgent], positions: dict[int, Pose2D]) -> None:
         """Track which robots stand still and which walkers they block. A walker is blocked by a robot standing still for
-        `ROBOT_STILL_S` where its body is within `BLOCK_NEAR` of the robot's body and it moved less than `STALL_M` in the
-        last `BLOCK_WAIT_S`: from then on its routes go round that robot (`_reroute`) until the robot moves again. Runs at
-        the start of each `compute`, before its tick is counted."""
+        `ROBOT_STILL_S` where its body is within `BLOCK_NEAR` of the robot's body and it advanced less than `STALL_M` along
+        its route in the last `BLOCK_WAIT_S` (the progress `_stalled` keeps; without it, its displacement): from then on its
+        routes go round that robot (`_reroute`) until the robot moves again. A walker the robot's push slides sideways round
+        it makes no progress along its route either: it is blocked as one that stands, and so goes round on the arc that
+        brings it back onto its route behind the robot, not on the diagonal to its next waypoint the push left it on. Runs
+        at the start of each `compute`, before its tick is counted."""
         for rid, (x, y, _) in self._robots.items():
             anchor = self._robot_since.get(rid)
             if anchor is None or math.hypot(x - anchor[0], y - anchor[1]) > ROBOT_STILL_M:
@@ -494,16 +515,29 @@ class GlobalPlanner(PoolAware, WallAware, Loggable, ABC):
             pos = positions.get(aid)
             if pos is None:
                 continue
+            entry = self._progress.get(aid)
+            odometer = math.nan if entry is None else entry[2]
             anchor = self._waited.get(aid)
-            if anchor is None or math.hypot(pos.x - anchor[0], pos.y - anchor[1]) > STALL_M:
-                self._waited[aid] = (pos.x, pos.y, self._tick)
+            if anchor is None or self._moved_on(anchor, pos, odometer) > STALL_M:
+                self._waited[aid] = (pos.x, pos.y, odometer, self._tick)
                 continue
-            if not still or self._tick - anchor[2] < window:
+            if not still or self._tick - anchor[3] < window:
                 continue
             radius = self._radius_of(aid)
             for rid, (x, y, r) in still.items():
                 if math.hypot(pos.x - x, pos.y - y) - r - radius <= BLOCK_NEAR:
                     self._blockers.setdefault(aid, {})[rid] = (x, y, r)
+
+    @staticmethod
+    def _moved_on(anchor: tuple[float, float, float, float], pos: Pose2D, odometer: float) -> float:
+        """How far a walker got since `anchor` (x, y, route odometer, tick): along its route by the odometer, without one
+        by its displacement; infinite where one of the two has an odometer and the other not, or the odometer started
+        afresh (`_stalled`), so the walker counts from here."""
+        if math.isnan(odometer) != math.isnan(anchor[2]):
+            return math.inf
+        if math.isnan(odometer):
+            return math.hypot(pos.x - anchor[0], pos.y - anchor[1])
+        return odometer - anchor[2] if odometer >= anchor[2] else math.inf
 
     def _sees_legs(self, agent_ids: list[int], starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
         """Whether each agent's straight leg from its start to its end is clear (`_sees`, the same walls for all)."""

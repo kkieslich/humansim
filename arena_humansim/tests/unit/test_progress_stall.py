@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from arena_humansim.core.agents.base import BaseAgent
 from arena_humansim.core.agents.types import KINEMATICS, SampledLocomotion
+from arena_humansim.core.pool import AgentPool
 from arena_humansim.global_planner import STALL_M, STUCK_AHEAD, PassageCommand, route_ahead, route_progress
 from arena_humansim.global_planner.navmesh import NavMeshPlanner, _turn_to
 from arena_humansim.utils.types import Pose2D
@@ -85,6 +86,45 @@ def test_a_walker_held_for_its_turn_waits_without_stalling(agent_factory: Callab
     spots = [(3.0, 1.0)] * 20
     assert _stall_calls(_planner(), agent_factory(agent_id=1, x=3.0, y=1.0), cmds, spots, hold=True) is None
     assert _stall_calls(_planner(), agent_factory(agent_id=1, x=3.0, y=1.0), cmds, spots) == 9
+
+
+def test_a_walker_held_still_for_a_robot_waits_without_stalling_and_counts_afresh_after(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]]) -> None:
+    """One the local planner holds still for a robot in its path (`AgentPool.robot_halted`, e.g. a long-cane user with
+    `robot_response: halt`) waits for the robot, as one held for its turn does: no stall however long the robot takes.
+    Once the halt ends its progress counts from there, a full `stall_time` (8 calls of 0.25 s)."""
+    cmds = commands_factory(agent_ids=[1], target=(18.0, 1.0))
+    agent = agent_factory(agent_id=1, x=3.0, y=1.0)
+    pool = AgentPool()
+    pool.add_agent(agent)
+    planner = _planner()
+    planner.attach(pool)
+    pool.robot_halted[pool.idx(1)] = True
+    assert _stall_calls(planner, agent, cmds, [(3.0, 1.0)] * 20) is None
+    pool.robot_halted[pool.idx(1)] = False
+    assert _stall_calls(planner, agent, cmds, [(3.0, 1.0)] * 20) == 8
+
+
+def test_a_walker_a_standing_robot_slides_sideways_is_blocked_by_it(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]]) -> None:
+    """A walker on its way along y = 1 meets a robot standing on its line, whose push slides it sideways 0.08 m a call: it
+    moves on, more than `STALL_M` in `BLOCK_WAIT_S` (2 s, 8 calls), but not along its route, so it is blocked by the robot
+    as one that stands, and gets the way round it that brings it back onto its route (`_reroute`). One that walks on along
+    its route past the robot is not."""
+    from arena_humansim.global_planner import BLOCK_WAIT_S, ROBOT_STILL_S
+
+    cmds = commands_factory(agent_ids=[1], target=(18.0, 1.0))
+    robot = {424242: (6.0, 1.0, 0.3)}
+    for slide, along, blocked in ((0.08, 0.0, True), (0.0, 0.2, False)):
+        planner = _planner()
+        agent = agent_factory(agent_id=1, x=1.0, y=1.0)
+        for _ in range(round(ROBOT_STILL_S / 0.25) + 1):
+            planner.set_robots(robot)
+            planner.compute([agent], cmds)
+        start = (5.3 - along * 4, 1.0)
+        for k in range(round(BLOCK_WAIT_S / 0.25) + 2):
+            agent.state.pose = Pose2D(x=start[0] + along * k, y=start[1] + slide * k)
+            planner.set_robots(robot)
+            planner.compute([agent], cmds)
+        assert (1 in planner.blockers()) is blocked
 
 
 def test_a_walker_whose_target_moves_stalls_as_any_other(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]]) -> None:
