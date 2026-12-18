@@ -12,7 +12,7 @@ from arena_humansim.core.agents import BaseAgent
 from arena_humansim.utils.types import Pose2D
 
 from .. import LocalPlanner
-from ..robot.base import fetch_to_disk
+from ..robot.base import fetch_to_disk, load_checkpoint
 
 if TYPE_CHECKING:
     from arena_humansim.core.pool import AgentPool
@@ -119,10 +119,7 @@ class SocialGAILPlanner(LocalPlanner):
             self._logger.warning(f"Fetching SocialGAIL weights to {weights} from {_WEIGHTS_URL}")
             fetch_to_disk(_WEIGHTS_URL, weights, sha256=_WEIGHTS_SHA256)
 
-        try:
-            ckpt = torch.load(str(weights), map_location=self._device, weights_only=True)
-        except (TypeError, RuntimeError):
-            ckpt = torch.load(str(weights), map_location=self._device)
+        ckpt = load_checkpoint(str(weights), self._device)
         actor.load_state_dict(ckpt["actor"])
         actor.eval()
         self._actor = actor

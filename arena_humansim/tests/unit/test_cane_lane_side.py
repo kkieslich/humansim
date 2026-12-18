@@ -1,6 +1,6 @@
-"""Long-cane users keep to the crowd's side by the wall they trail, not by a lane line across open floor: they plan
-without lane costs (`NavMeshPlanner._keeps_lanes`) and `follow_walls` takes the lane-side wall of a two-way corridor
-where it can be reached without leaving the walls' reach."""
+"""Long-cane users keep to the crowd's side: their routes keep the lanes as everyone's do, and where the crowd keeps
+lanes their cane trails only the wall on their own side (`follow_walls`, `lanes`; plans/CANE_ENCOUNTERS.md R8), however
+far across the corridor it lies. Where their turn leaves that wall, they cross the open floor straight to the next."""
 
 from __future__ import annotations
 
@@ -62,15 +62,16 @@ def _wall_distance(points: np.ndarray, walls: list[Segment]) -> np.ndarray:
     return np.hypot(gap[..., 0], gap[..., 1]).min(axis=1)
 
 
-@pytest.mark.parametrize("side", ["left", "right"])
-def test_a_cane_heading_for_a_side_corridor_trails_the_wall_it_leaves_by_whatever_the_lane_side(side: str, agent_factory: Callable[..., BaseAgent]) -> None:
-    """South down the hall to the west corridor: the west wall leads there. Keeping the lane side by the east wall
-    would mean crossing the hall's floor to the corridor's mouth."""
+@pytest.mark.parametrize(("side", "x"), [("right", OFFSET), ("left", 8.0 - OFFSET)])
+def test_a_cane_heading_for_a_side_corridor_trails_its_own_side_s_wall_and_crosses_where_its_turn_leaves_it(side: str, x: float, agent_factory: Callable[..., BaseAgent]) -> None:
+    """South down the hall to the west corridor. Keeping right, the west wall is its own and leads there. Keeping left,
+    its own is the east wall, the west one the other direction's: it trails the east wall and, where its turn leaves
+    it, crosses the hall's floor straight to the corridor's mouth, and then keeps the corridor's south wall."""
     (route,) = _canes(_planner(HALL, side), agent_factory, [((3.0, 18.0), (-11.0, -1.0))])
-    in_hall = route[(route[:, 1] > 1.0) & (route[:, 1] < 14.0)]
-    assert in_hall[:, 0] == pytest.approx(OFFSET, abs=0.05)
-    left_start = np.hypot(route[:, 0] - 3.0, route[:, 1] - 18.0) > 3.0
-    assert _wall_distance(route[left_start], HALL).max() <= 1.0
+    in_hall = route[(route[:, 1] > 4.0) & (route[:, 1] < 14.0)]
+    assert in_hall[:, 0] == pytest.approx(x, abs=0.05)
+    in_corridor = route[(route[:, 0] > -9.0) & (route[:, 0] < -2.0)]
+    assert in_corridor[:, 1] == pytest.approx(-OFFSET if side == "right" else -2.0 + OFFSET, abs=0.05)
 
 
 def test_canes_both_ways_round_an_8m_bend_trail_their_own_lane_side_walls(agent_factory: Callable[..., BaseAgent]) -> None:
@@ -86,14 +87,10 @@ def test_canes_both_ways_round_an_8m_bend_trail_their_own_lane_side_walls(agent_
         assert _wall_distance(route, BEND).max() <= 4.0 + 1e-6
 
 
-def test_canes_plan_on_lane_free_routers_and_others_keep_the_lanes(agent_factory: Callable[..., BaseAgent]) -> None:
+def test_canes_plan_on_the_lane_routers_and_find_their_way_round_corners_by_the_wall(agent_factory: Callable[..., BaseAgent]) -> None:
+    """Every router keeps the lanes; a cane user trails walls (`_trails`), so it takes no corner as a gate."""
     planner = _planner(BEND, "left")
     _canes(planner, agent_factory, [((3.0, 0.0), (40.0, 41.0))])
-    assert not planner._keeps_lanes(1)
-    assert planner._keeps_lanes(9)
-    clearance = planner.clearance_for(0.25)
-    assert planner._router_for(clearance, lanes=False)._lane_weight == 0.0
-    assert planner._router_for(clearance)._lane_weight == LANE_WEIGHT
-    assert planner._router_for(clearance, lanes=False) is planner._router_for(clearance, lanes=False)
-    none = _planner(BEND, "none")
-    assert none._router_for(clearance, lanes=False) is none._router_for(clearance)
+    assert planner._trails(1)
+    assert not planner._trails(9)
+    assert planner._router_for(planner.clearance_for(0.25))._lane_weight == LANE_WEIGHT

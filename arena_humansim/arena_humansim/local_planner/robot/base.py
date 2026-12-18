@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import pickle
 import random
 import tempfile
 import urllib.request
@@ -10,8 +11,12 @@ from abc import ABC
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .. import LocalPlanner
+
+if TYPE_CHECKING:
+    import torch
 
 _FETCH_TIMEOUT_SECONDS = 60.0
 
@@ -57,6 +62,22 @@ def fetch_to_disk(url: str, dest: Path, timeout: float = _FETCH_TIMEOUT_SECONDS,
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def load_checkpoint(path: str | Path, device: torch.device) -> dict[str, Any]:
+    """Load a policy checkpoint with torch, as tensors only where the file allows it.
+
+    The published SARL and DS-RNN checkpoints predate torch's zip format and pickle
+    more than tensors, so torch refuses them with ``weights_only=True`` (its default
+    since 2.6). Those are loaded in full: they are the sha256-pinned files
+    ``fetch_to_disk`` downloaded, or a file the user named.
+    """
+    import torch
+
+    try:
+        return torch.load(str(path), map_location=device, weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError):
+        return torch.load(str(path), map_location=device, weights_only=False)
 
 
 class RobotPolicy(LocalPlanner, ABC):
