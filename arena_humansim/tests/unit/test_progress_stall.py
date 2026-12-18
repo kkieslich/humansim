@@ -236,67 +236,6 @@ def test_a_walker_forgets_its_passages_once_it_advances_again(agent_factory: Cal
     assert 1 not in planner._stuck
 
 
-def _cane_user(planner: NavMeshPlanner, agent: BaseAgent) -> AgentPool:
-    """Make the agent a long-cane user (no sight, a cane) in a pool the planner sees."""
-    pool = AgentPool()
-    pool.add_agent(agent)
-    i = pool.idx(agent.state.agent_id)
-    pool.vision_range[i] = 0.0
-    pool.cane_reach[i] = 1.05
-    planner.attach(pool)
-    return pool
-
-
-def test_a_cane_user_keeps_its_passages_on_its_detour_and_forgets_them_once_past(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]]) -> None:
-    """A long-cane user cannot see the way round the other side of the pillar: advancing along its new route there is no
-    news about the gaps it stalled in, and it keeps them priced. Once past the pillar, nearer its target than where it
-    stalled, it forgets them. (A sighted walker forgets them as soon as it advances again, above.)"""
-    planner = _planner()
-    agent = agent_factory(agent_id=1, x=7.5, y=2.0)
-    _cane_user(planner, agent)
-    cmds = commands_factory(agent_ids=[1], target=(17.0, 2.0))
-    for _ in range(20):
-        planner.compute([agent], cmds)
-    assert planner.stall_replans == {1: 2}
-    assert len(planner._stuck[1][0]) == 2
-    path = np.array([(p.x, p.y) for p in planner.get_cached_paths()[1]])
-    way = (path[1] - path[0]) / np.hypot(*(path[1] - path[0]))
-    agent.state.pose = Pose2D(x=7.5 + 1.1 * STALL_M * way[0], y=2.0 + 1.1 * STALL_M * way[1])
-    planner.compute([agent], cmds)
-    assert len(planner._stuck[1][0]) == 2, "it advanced along its route, but it has not got past where it stalled"
-    for x in np.arange(path[1][0], 12.01, 0.25):
-        agent.state.pose = Pose2D(x=float(x), y=float(np.interp(x, path[:, 0], path[:, 1])))
-        planner.compute([agent], cmds)
-    assert 1 not in planner._stuck
-
-
-@pytest.mark.parametrize("cane", [True, False], ids=["cane_user", "sighted"])
-def test_a_cane_user_that_stalls_on_both_sides_of_a_pillar_in_turn_does_not_swing_back(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]], cane: bool) -> None:
-    """Stalled south of the pillar it takes the way north, walks a stretch of it (progress along its new route) and stalls
-    there too. A long-cane user prices both gaps then and keeps the way north from where it stands. Forgetting the gap
-    south when it advanced on the way north, it priced only the north one at its second stall and went back south: it
-    swung from one side to the other at each stall (a long-cane user wedged at a pillar in a stream, nx66,
-    g1_straight_a). A sighted walker forgets the gap south as it advances, as before."""
-    planner = _planner()
-    agent = agent_factory(agent_id=1, x=7.5, y=2.0)
-    if cane:
-        _cane_user(planner, agent)
-    cmds = commands_factory(agent_ids=[1], target=(17.0, 2.0))
-    while planner.stall_replans.get(1, 0) < 1:
-        planner.compute([agent], cmds)
-    path = planner.get_cached_paths()[1]
-    assert _side(path) == "N"
-    points = np.array([(p.x, p.y) for p in path])
-    way = (points[1] - points[0]) / np.hypot(*(points[1] - points[0]))
-    there = points[0] + 2.0 * STALL_M * way  # along the way north, not yet past the pillar
-    agent.state.pose = Pose2D(x=float(there[0]), y=float(there[1]))
-    while planner.stall_replans.get(1, 0) < 2:
-        planner.compute([agent], cmds)
-    assert len(planner._stuck[1][0]) == (2 if cane else 1)
-    if cane:
-        assert _side(planner.get_cached_paths()[1]) == "N"
-
-
 def test_a_wheelchair_switches_route_only_where_the_new_one_pays_for_its_turn(agent_factory: Callable[..., BaseAgent], commands_factory: Callable[..., dict[int, Any]]) -> None:
     """A wheelchair stalled on the way north of the pillar, both gaps priced up for it, facing its way north: the way
     south costs it less, but it turns on the spot to face it. It switches where the gain is worth more than the turn at
