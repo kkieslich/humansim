@@ -195,7 +195,10 @@ def test_overtaker_triggers_behind_the_robot_and_ends_up_ahead_of_it(rig: Callab
     r = rig([(2, "overtaking", -4.0, 0.8, 0.0)], robot_x=-12.0)
     r.step(100)
     assert r.sequence(2) == "idle"
-    r.step(120)
+    for _ in range(120):
+        r.step()
+        if r.sequence(2) != "idle":
+            break
     assert r.sequence(2) == "overtake"
     assert r.fired[2] == pytest.approx(-4.0, abs=1.0)
     for _ in range(300):

@@ -353,7 +353,7 @@ For a `dynamic:` scenario entry, `ArenaHumanDynamicObstacle.sample_params` (in [
 
 ## Included types
 
-- `adult` - nominal pedestrian (desired 1.1 m/s, 5 m vision, 180deg FOV).
+- `adult` - nominal pedestrian (desired 1.3 m/s, 5 m vision, 180deg FOV). Speeds fitted to recorded trajectories (`SOURCES.md`).
 - `elder` - slower, narrower FOV, longer SFM relaxation, and weaker, later avoidance than `adult` (older adults start avoiding about 1 m later and leave most of it to the other person). Demonstrates how heterogeneity drops out of a handful of distribution tweaks.
 - `child` - small body (0.18 m), wide speed spread (0.4-1.8 m/s), 3 m vision, weaker SFM repulsion.
 - `hurried` - fast (desired 1.7 m/s), narrower FOV, shorter SFM relaxation and repulsion range.
