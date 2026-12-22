@@ -28,7 +28,13 @@ def fold_line_slots(
     base_step: float | None = None,
 ) -> list[Pose2D]:
     """Lay queue slots backward from ``front_pose`` along ``theta + pi``, folding 90 degrees along walls when ``clearance``
-    shows a wall closer than ``wall_margin`` ahead so no queue slot or approach target projects across a solid wall."""
+    shows a wall closer than ``wall_margin`` ahead so no queue slot or approach target projects across a solid wall.
+
+    The slots keep ``wall_margin`` from every wall, not only from the one ahead: they are laid from the front pushed off
+    the walls beside it (`_line_start`), and a leg ends where a body of that radius would touch a wall beside it or a
+    corner it passes (`_room`). ``wall_margin`` exceeds the navmesh's inflation radius (0.38 m by default), so every
+    slot lies on the floor the walkers are routed on; a slot nearer a wall than that could lie in a gap where no point
+    keeps the radius, which no route reaches."""
     if not spacings:
         return []
     has_walls = clearance is not None and clearance._grid.segments.shape[0] > 0
@@ -45,7 +51,7 @@ def fold_line_slots(
         return out
 
     assert clearance is not None
-    x, y = front_pose.x, front_pose.y
+    x, y, body = _line_start(front_pose, clearance, wall_margin)
     grow_yaw = front_pose.theta + math.pi
     face_yaw = front_pose.theta
     prev_grow: float | None = None
@@ -59,7 +65,7 @@ def fold_line_slots(
                 break
             ux, uy = math.cos(grow_yaw), math.sin(grow_yaw)
             reach = rem + wall_margin + 2.0
-            free = float(clearance.free(np.array([[x, y]], dtype=np.float64), np.array([[ux, uy]], dtype=np.float64), reach)[0])
+            free = float(_room(clearance, x, y, np.array([[ux, uy]], dtype=np.float64), reach, wall_margin, body)[0])
             avail = max(0.0, free - wall_margin)
             if avail >= rem - 1e-9:
                 x += rem * ux
@@ -73,7 +79,7 @@ def fold_line_slots(
             rem -= avail
             cands = (grow_yaw + 0.5 * math.pi, grow_yaw - 0.5 * math.pi)
             dirs = np.array([[math.cos(c), math.sin(c)] for c in cands], dtype=np.float64)
-            frees = clearance.free(np.repeat(np.array([[x, y]], dtype=np.float64), 2, axis=0), dirs, max(_FOLD_PROBE_REACH, rem + wall_margin + 2.0))
+            frees = _room(clearance, x, y, dirs, max(_FOLD_PROBE_REACH, rem + wall_margin + 2.0), wall_margin, body)
             best_idx = 0 if float(frees[0]) >= float(frees[1]) else 1
             if prev_grow is not None:
                 rev = prev_grow + math.pi
@@ -95,6 +101,28 @@ def fold_line_slots(
             face_yaw = math.remainder(grow_yaw + math.pi, math.tau)
         poses.append(Pose2D(x=x, y=y, theta=face_yaw))
     return poses
+
+
+def _line_start(front_pose: Pose2D, clearance: Clearance, wall_margin: float) -> tuple[float, float, float]:
+    """Where `fold_line_slots` lays the slots behind the front from, and the radius they keep from every wall: the front
+    pushed off the walls nearer than ``wall_margin`` (an object against a wall that faces along it puts its front that
+    near the wall), and ``wall_margin``; where the floor there is narrower than two margins, the front itself and the
+    room it has."""
+    seated = clearance.seat(front_pose.x, front_pose.y, wall_margin)
+    if seated is not None:
+        return seated[0], seated[1], wall_margin
+    return front_pose.x, front_pose.y, max(0.0, clearance.distance(front_pose.x, front_pose.y, wall_margin) - 1e-6)
+
+
+def _room(clearance: Clearance, x: float, y: float, dirs: np.ndarray, reach: float, wall_margin: float, body: float) -> np.ndarray:
+    """Room from (x, y) along each unit direction as a ray reads it, cut to where a body of radius ``body`` moving that
+    way touches a wall, plus ``wall_margin``: a slot ``wall_margin`` short of it keeps ``body`` from a wall beside the
+    line or a corner it passes as well as ``wall_margin`` from the wall straight ahead."""
+    origins = np.repeat(np.array([[x, y]], dtype=np.float64), len(dirs), axis=0)
+    room = clearance.free(origins, dirs, reach)
+    if body > 0.0:
+        room = np.minimum(room, clearance.free(origins, dirs, reach, radius=body) + wall_margin)
+    return room
 
 
 @attrs.define
