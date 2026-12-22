@@ -8,7 +8,12 @@ from numba import njit
 
 from arena_humansim.core.pool import AgentPool, PoolAware
 from arena_humansim.utils.types import Segments, WallAware
-from arena_humansim.utils.wall_grid import WallGrid, cast_one, cast_rays
+from arena_humansim.utils.wall_grid import WallGrid, cast_one, cast_rays, nearest_wall, sweep_discs
+
+#: tries of `Clearance.seat` to push a point off the walls it is too near, each off the nearest one
+SEAT_TRIES = 8
+#: how far past the radius `Clearance.seat` pushes a point, so it keeps the radius after rounding [m]
+SEAT_MARGIN = 1e-3
 
 
 @njit(cache=True)
@@ -85,6 +90,8 @@ class Clearance(WallAware, PoolAware):
         grid = WallGrid([((0.0, 1.0), (1.0, 1.0))])
         _sides_kernel(np.zeros((1, 5)), np.zeros(1), grid.segments, grid.cell_start, grid.cell_walls, grid.wall_cx0, grid.wall_cy0, grid.origin_x, grid.origin_y, grid.cell, grid.nx, grid.ny, np.empty((1, 2)))
         _crowd_kernel(np.zeros(1, dtype=np.int64), np.zeros((1, 2)), np.ones(1), np.zeros(2, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros((1, 2)), np.zeros(2, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(1, dtype=np.int64))
+        sweep_discs(grid, np.zeros((1, 2)), np.array([[0.0, 1.0]]), 2.0, 0.5)
+        nearest_wall(grid, 0.0, 0.0, 2.0)
 
     def set_walls(self, segments: Segments) -> None:
         self._grid = WallGrid(segments)
@@ -93,8 +100,34 @@ class Clearance(WallAware, PoolAware):
     def attach(self, pool: AgentPool) -> None:
         self._pool = pool
 
-    def free(self, origins: np.ndarray, dirs: np.ndarray, max_dist: float | np.ndarray) -> np.ndarray:
+    def free(self, origins: np.ndarray, dirs: np.ndarray, max_dist: float | np.ndarray, radius: float = 0.0) -> np.ndarray:
+        """Free room along each ray from its origin, at most max_dist: to the first wall it crosses, or with `radius` how
+        far a disc of that radius centred on the origin moves along the (unit) direction before it touches a wall it
+        moves towards (`sweep_discs`), so also a wall beside the ray closer than the radius."""
+        if radius > 0.0:
+            return sweep_discs(self._grid, origins, dirs, max_dist, radius)
         return cast_rays(self._grid, origins, dirs, max_dist)
+
+    def seat(self, x: float, y: float, radius: float) -> tuple[float, float] | None:
+        """(x, y) where it keeps `radius` from every wall, else that point pushed off the nearest walls until it does, as
+        the navmesh router snaps a target off the walls; None where no point near it does (the floor is narrower than
+        two radii there) or the push would cross a wall."""
+        px, py = x, y
+        for tries in range(SEAT_TRIES + 1):
+            dist, wx, wy = nearest_wall(self._grid, px, py, radius)
+            if dist >= radius:
+                break
+            if tries == SEAT_TRIES or dist <= 1e-9:
+                return None
+            px, py = wx + (px - wx) / dist * (radius + SEAT_MARGIN), wy + (py - wy) / dist * (radius + SEAT_MARGIN)
+        moved = math.hypot(px - x, py - y)
+        if moved > 0.0 and float(self.free(np.array([[x, y]]), np.array([[(px - x) / moved, (py - y) / moved]]), moved)[0]) < moved:
+            return None
+        return px, py
+
+    def distance(self, x: float, y: float, reach: float) -> float:
+        """The distance from (x, y) to the nearest wall, at most `reach`."""
+        return nearest_wall(self._grid, x, y, reach)[0]
 
     def sides(self, poses: np.ndarray, stations: np.ndarray) -> np.ndarray:
         """Free room left and right of each (x, y, heading, reach) row, the least over rays cast from the given distances ahead."""

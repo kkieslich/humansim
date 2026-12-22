@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import numpy as np
@@ -21,10 +22,13 @@ from arena_humansim.core.formation.anchor import PoseAnchor
 from arena_humansim.core.formation.clearance import Clearance
 from arena_humansim.core.formation.line import LINE_WALL_MARGIN, LineFormation
 from arena_humansim.core.world_knowledge import WorldKnowledge, WorldObject
+from arena_humansim.global_planner.navmesh import NavMeshPlanner
 from arena_humansim.utils.event_bus import EventBus
+from arena_humansim.utils.geometry import box_wall_segments
 from arena_humansim.utils.types import (
     BehaviorTreeMovement,
     CommandType,
+    FormationSpec,
     HighLevelCommand,
     NeedsState,
     NeedState,
@@ -86,6 +90,65 @@ def test_line_formation_and_approach_fold_inside_pocket_room_walls(agent_factory
     assert node.update() == py_trees.common.Status.SUCCESS
     assert ctx.target_pose == approach
     assert ctx.interaction_radius >= 1.5 - 1e-6
+
+
+def _clinic_corner_walls() -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """s2n_clinic_2's lounge_3 round coffee_machine_2's queue, as the crowd got it: the south wall with its door
+    (x 24.186-26.086), the east wall, and the footprints of coffee_machine_2 (flush on the south wall, its front facing
+    east along it) and fountain_1 (against the east wall, 0.75 m off the south wall)."""
+    return [
+        ((20.37, 8.69), (24.186, 8.69)),
+        ((26.086, 8.69), (27.315, 8.69)),
+        ((27.315, 8.69), (27.315, 17.08)),
+        ((20.37, 8.69), (20.37, 17.08)),
+        ((20.37, 17.08), (27.315, 17.08)),
+        *box_wall_segments(Pose2D(x=21.18, y=8.95, theta=0.0), -0.1998, 0.2006, -0.17, 0.17),
+        *box_wall_segments(Pose2D(x=27.03, y=9.61, theta=-math.pi), -0.1998, 0.2006, -0.17, 0.17),
+    ]
+
+
+def _wall_distance(walls: list[tuple[tuple[float, float], tuple[float, float]]], pose: Pose2D) -> float:
+    p = np.array([pose.x, pose.y])
+    best = math.inf
+    for a, b in walls:
+        a_, d = np.array(a), np.array(b) - np.array(a)
+        s = float(np.clip(np.dot(p - a_, d) / max(float(np.dot(d, d)), 1e-18), 0.0, 1.0))
+        best = min(best, float(np.hypot(*(p - a_ - s * d))))
+    return best
+
+
+def test_line_along_a_wall_keeps_the_margin_beside_it_and_stays_routable(agent_factory: Callable[..., BaseAgent]) -> None:
+    """s2n_clinic_2 (humansim b1c67f5, seed 1): coffee_machine_2's line ran 0.26 m off the south wall, as its front does,
+    since only the wall ahead was kept `LINE_WALL_MARGIN` off. Its sixth slot on stopped 0.45 m short of the east wall,
+    under fountain_1, where the floor between fountain and wall (0.75 m) is narrower than two inflation radii: no point
+    there keeps the navmesh's radius, the target does not snap onto the mesh and no route reaches it, so its walkers
+    stood 'unroutable'. Every slot and approach target behind the front keeps the margin from every wall, so it lies
+    on the routed floor."""
+    walls = _clinic_corner_walls()
+    clearance = Clearance()
+    clearance.set_walls(walls)
+    world = WorldKnowledge(clearance=clearance)
+    machine = WorldObject(object_id="coffee_machine_2", type="coffee_machine", pose=Pose2D(x=21.18, y=8.95, theta=-math.pi), capacity=1, formation=FormationSpec(type="line", params={"base_step": 1.0, "front_offset": 0.8}))
+    world.add_object(machine)
+    agents = {aid: agent_factory(agent_id=aid, x=23.0, y=12.0) for aid in range(1, 9)}
+    line = LineFormation(anchor=PoseAnchor(fixed=machine.pose), agent_lookup=lambda aid: agents.get(aid), base_step=1.0, front_offset=0.8)
+    line.clearance = clearance
+    for aid in agents:
+        line.on_join(aid)
+    targets = line.tick(dt=0.05)
+    queued = [targets[aid] for aid in range(2, 9)]
+    approaches = []
+    for waiting in range(1, 9):
+        world.set_counts({"coffee_machine_2": waiting}, {"coffee_machine_2": 1})
+        approaches.append(_approach_pose_for(machine, world, interaction_name="QUEUE_USE"))
+    planner = NavMeshPlanner()
+    planner.set_walls(walls)
+    lounge = Pose2D(x=23.5, y=13.0)
+    paths = planner.paths([(lounge, pose) for pose in [*queued, *approaches]])
+    assert [pose for pose, path in zip([*queued, *approaches], paths, strict=True) if path is None] == []
+    for pose in [*queued, *approaches]:
+        assert _wall_distance(walls, pose) >= LINE_WALL_MARGIN - 1e-6, pose
+        assert planner.snap_terminal(pose) == pose, pose
 
 
 def test_sequence_state_machine_defers_failed_need_sequence_and_clears_command(agent_factory: Callable[..., BaseAgent]) -> None:
